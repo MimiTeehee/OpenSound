@@ -1,0 +1,8 @@
+/target
+**/*.rs.bk
+*.pdb
+*.log
+*.zip
+*.7z
+.DS_Store
+Thumbs.db

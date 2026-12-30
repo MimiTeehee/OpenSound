@@ -1,0 +1,2820 @@
+//! Liquid Glass modal overlays for OpenSound:
+//! - Tag Editor (single & multi-file batch, dual-chunk WAV tags, cover art, online lookup, BPM & Key)
+//! - Batch Rename (Find/Replace, Prefix/Suffix, Numbering, Case, Tag-to-Filename)
+//! - Download & Convert Pane (`yt-dlp` / `spotDL` + FFmpeg converter)
+//! - Preferences (Appearance, Playback, Convert, General)
+
+use crate::analyzer::{self, AnalysisResult};
+use crate::config::{
+    AppConfig, DownloadFormat, PlaylistMode, ThemeMode, VisualizerColorPreset, VisualizerPosition,
+    VisualizerPreset,
+};
+use crate::converter::{
+    AudioBitrate, ChannelsOption, ConvertFormat, ConvertJobRequest, ConvertOptions,
+    ConverterManager, SampleRateOption,
+};
+use crate::downloader::{
+    DownloadEngine, DownloadJobRequest, DownloadManager, InstallToolTarget, ToolInstaller,
+    ToolStatus,
+};
+use crate::liquid_glass_gl::GlassDrawParams;
+use crate::metadata_lookup::{self, LookupSource, OnlineTrackMatch};
+use crate::rename::{self, BulkRenameSpec, NumberingMode, RenameCaseMode, RenamePreviewItem};
+use crate::sf_svg::SfSymbol;
+use crate::tags::{self, TagPatch, TrackTags};
+use crate::theme::{self, TahoeTheme};
+use crate::tray;
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, Id, Layout, Margin, Order, Pos2, Rect, RichText, Stroke,
+    TextureHandle, TextureOptions, Ui, Vec2,
+};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    Appearance,
+    Playback,
+    MediaStudio,
+    Integrations,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StudioTab {
+    Download,
+    Convert,
+}
+
+#[derive(Default)]
+struct AsyncLookupState {
+    searching: bool,
+    results: Vec<OnlineTrackMatch>,
+    error: Option<String>,
+    cover_downloading: bool,
+    downloaded_cover: Option<Vec<u8>>,
+    cover_error: Option<String>,
+}
+
+#[derive(Default)]
+struct AsyncAnalyzeState {
+    running: bool,
+    result: Option<Result<AnalysisResult, String>>,
+}
+
+pub struct TagEditorState {
+    pub paths: Vec<PathBuf>,
+    pub has_wav: bool,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub album_artist: String,
+    pub track: String,
+    pub disc: String,
+    pub year: String,
+    pub genre: String,
+    pub bpm: String,
+    pub key: String,
+    pub comment: String,
+    /// Tracks which fields the user actively touched in multi-file batch mode.
+    pub touched: [bool; 11],
+    pub mixed: [bool; 11],
+    pub cover_bytes: Option<Vec<u8>>,
+    pub cover_tex: Option<TextureHandle>,
+    pub cover_changed: bool,
+    pub error: Option<String>,
+
+    // Online Lookup (Genius / iTunes / Deezer)
+    pub lookup_query: String,
+    lookup_async: Arc<Mutex<AsyncLookupState>>,
+    lookup_results: Vec<OnlineTrackMatch>,
+    lookup_thumbs: Vec<Option<TextureHandle>>,
+    lookup_error: Option<String>,
+    lookup_expanded: bool,
+
+    // Async BPM & Key DSP analyzer
+    analyze_async: Arc<Mutex<AsyncAnalyzeState>>,
+    analyze_status: Option<String>,
+}
+
+impl TagEditorState {
+    pub fn open(items: &[(PathBuf, TrackTags)], ctx: &egui::Context) -> Self {
+        let paths: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
+        let has_wav = paths.iter().any(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+        });
+
+        let collect = |f: fn(&TrackTags) -> &str| -> (String, bool) {
+            if items.is_empty() {
+                return (String::new(), false);
+            }
+            let first = f(&items[0].1);
+            if items.iter().all(|(_, t)| f(t) == first) {
+                (first.to_string(), false)
+            } else {
+                (String::new(), true)
+            }
+        };
+
+        let (title, m0) = collect(|t| &t.title);
+        let (artist, m1) = collect(|t| &t.artist);
+        let (album, m2) = collect(|t| &t.album);
+        let (album_artist, m3) = collect(|t| &t.album_artist);
+        let (track, m4) = collect(|t| &t.track);
+        let (disc, m5) = collect(|t| &t.disc);
+        let (year, m6) = collect(|t| &t.year);
+        let (genre, m7) = collect(|t| &t.genre);
+        let (bpm, m8) = collect(|t| &t.bpm);
+        let (key, m9) = collect(|t| &t.key);
+        let (comment, m10) = collect(|t| &t.comment);
+
+        let cover_bytes = items.first().and_then(|(p, _)| tags::read_cover_art(p));
+        let cover_tex = cover_bytes
+            .as_deref()
+            .and_then(|b| decode_cover_texture(ctx, "opensound_cover_preview", b, 256));
+
+        let lookup_query = items
+            .first()
+            .map(|(p, t)| metadata_lookup::default_query_for_track(p, t))
+            .unwrap_or_default();
+
+        let is_single = items.len() == 1;
+        Self {
+            paths,
+            has_wav,
+            title,
+            artist,
+            album,
+            album_artist,
+            track,
+            disc,
+            year,
+            genre,
+            bpm,
+            key,
+            comment,
+            touched: [is_single; 11],
+            mixed: [m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10],
+            cover_bytes,
+            cover_tex,
+            cover_changed: false,
+            error: None,
+            lookup_query,
+            lookup_async: Arc::new(Mutex::new(AsyncLookupState::default())),
+            lookup_results: Vec::new(),
+            lookup_thumbs: Vec::new(),
+            lookup_error: None,
+            lookup_expanded: false,
+            analyze_async: Arc::new(Mutex::new(AsyncAnalyzeState::default())),
+            analyze_status: None,
+        }
+    }
+
+    pub fn build_patch(&self) -> TagPatch {
+        let single = self.paths.len() == 1;
+        let pick = |idx: usize, val: &String| -> Option<String> {
+            if single || self.touched[idx] {
+                Some(val.clone())
+            } else {
+                None
+            }
+        };
+        TagPatch {
+            title: pick(0, &self.title),
+            artist: pick(1, &self.artist),
+            album: pick(2, &self.album),
+            album_artist: pick(3, &self.album_artist),
+            track: pick(4, &self.track),
+            disc: pick(5, &self.disc),
+            year: pick(6, &self.year),
+            genre: pick(7, &self.genre),
+            bpm: pick(8, &self.bpm),
+            key: pick(9, &self.key),
+            comment: pick(10, &self.comment),
+            cover_art: if self.cover_changed {
+                Some(self.cover_bytes.clone())
+            } else {
+                None
+            },
+        }
+    }
+
+    fn trigger_lookup(&mut self, genius_token: &str, ctx: &egui::Context) {
+        let q = self.lookup_query.trim().to_string();
+        if q.is_empty() {
+            self.lookup_error = Some("Enter a song title or artist first.".into());
+            return;
+        }
+        self.lookup_expanded = true;
+        self.lookup_error = None;
+        self.lookup_results.clear();
+        self.lookup_thumbs.clear();
+
+        let state = Arc::clone(&self.lookup_async);
+        if let Ok(mut g) = state.lock() {
+            g.searching = true;
+            g.results.clear();
+            g.error = None;
+        }
+        let tok = genius_token.to_string();
+        let ctx = ctx.clone();
+        thread::Builder::new()
+            .name("opensound-lookup".into())
+            .spawn(move || {
+                let res = metadata_lookup::search_all_sources(&q, &tok);
+                if let Ok(mut g) = state.lock() {
+                    g.searching = false;
+                    match res {
+                        Ok(list) => {
+                            if list.is_empty() {
+                                g.error = Some("No matches found on Genius / iTunes / Deezer.".into());
+                            } else {
+                                g.results = list;
+                            }
+                        }
+                        Err(e) => g.error = Some(e),
+                    }
+                }
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    fn apply_match(&mut self, m: &OnlineTrackMatch, ctx: &egui::Context) {
+        if !m.title.is_empty() {
+            self.title = m.title.clone();
+            self.touched[0] = true;
+        }
+        if !m.artist.is_empty() {
+            self.artist = m.artist.clone();
+            self.touched[1] = true;
+        }
+        if !m.album.is_empty() {
+            self.album = m.album.clone();
+            self.touched[2] = true;
+        }
+        if !m.year.is_empty() {
+            self.year = m.year.clone();
+            self.touched[6] = true;
+        }
+        if !m.genre.is_empty() {
+            self.genre = m.genre.clone();
+            self.touched[7] = true;
+        }
+        if let Some(ref b) = m.bpm {
+            self.bpm = b.clone();
+            self.touched[8] = true;
+        }
+        // Immediately preview thumbnail while high-res 1000x1000 cover art downloads in background
+        if let Some(ref tb) = m.thumb_bytes {
+            self.cover_tex = decode_cover_texture(ctx, "opensound_cover_preview", tb, 256);
+            self.cover_bytes = Some(tb.clone());
+            self.cover_changed = true;
+        }
+        if let Some(url) = m.cover_url.clone() {
+            let state = Arc::clone(&self.lookup_async);
+            if let Ok(mut g) = state.lock() {
+                g.cover_downloading = true;
+                g.downloaded_cover = None;
+                g.cover_error = None;
+            }
+            let ctx = ctx.clone();
+            thread::Builder::new()
+                .name("opensound-cover-dl".into())
+                .spawn(move || {
+                    let res = metadata_lookup::download_image_bytes(&url);
+                    if let Ok(mut g) = state.lock() {
+                        g.cover_downloading = false;
+                        match res {
+                            Ok(bytes) => g.downloaded_cover = Some(bytes),
+                            Err(e) => g.cover_error = Some(e),
+                        }
+                    }
+                    ctx.request_repaint();
+                })
+                .ok();
+        }
+    }
+
+    fn trigger_bpm_key_detect(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.paths.first().cloned() else {
+            return;
+        };
+        let state = Arc::clone(&self.analyze_async);
+        if let Ok(mut g) = state.lock() {
+            if g.running {
+                return;
+            }
+            g.running = true;
+            g.result = None;
+        }
+        self.analyze_status = Some("Analyzing BPM & Key…".into());
+        let ctx = ctx.clone();
+        thread::Builder::new()
+            .name("opensound-dsp-analyze".into())
+            .spawn(move || {
+                let res = analyzer::analyze_file(&path);
+                if let Ok(mut g) = state.lock() {
+                    g.running = false;
+                    g.result = Some(res);
+                }
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    fn poll_async(&mut self, ctx: &egui::Context) {
+        if let Ok(mut g) = self.lookup_async.lock() {
+            if !g.results.is_empty() {
+                let list = std::mem::take(&mut g.results);
+                self.lookup_thumbs = list
+                    .iter()
+                    .enumerate()
+                    .map(|(i, m)| {
+                        m.thumb_bytes.as_deref().and_then(|b| {
+                            decode_cover_texture(ctx, &format!("lookup_thumb_{i}"), b, 64)
+                        })
+                    })
+                    .collect();
+                self.lookup_results = list;
+            }
+            if let Some(err) = g.error.take() {
+                self.lookup_error = Some(err);
+            }
+            if let Some(bytes) = g.downloaded_cover.take() {
+                self.cover_tex = decode_cover_texture(ctx, "opensound_cover_preview", &bytes, 256);
+                self.cover_bytes = Some(bytes);
+                self.cover_changed = true;
+            }
+            if let Some(err) = g.cover_error.take() {
+                self.lookup_error = Some(format!("Cover download: {err}"));
+            }
+        }
+
+        if let Ok(mut g) = self.analyze_async.lock() {
+            if let Some(res) = g.result.take() {
+                match res {
+                    Ok(ar) => {
+                        let mut parts = Vec::new();
+                        if let Some(b) = ar.bpm {
+                            self.bpm = b.to_string();
+                            self.touched[8] = true;
+                            parts.push(format!("{b} BPM"));
+                        }
+                        if let Some(k) = ar.key {
+                            self.key = k.clone();
+                            self.touched[9] = true;
+                            parts.push(k);
+                        }
+                        self.analyze_status = Some(if parts.is_empty() {
+                            "Could not detect BPM/Key".into()
+                        } else {
+                            format!("Detected: {}", parts.join(" · "))
+                        });
+                    }
+                    Err(e) => {
+                        self.analyze_status = Some(format!("Analyze failed: {e}"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub struct BulkRenameModalState {
+    pub items: Vec<(PathBuf, TrackTags)>,
+    pub spec: BulkRenameSpec,
+    pub error: Option<String>,
+}
+
+pub struct MediaStudioState {
+    pub tab: StudioTab,
+    // Downloader tab
+    pub urls_input: String,
+    pub engine: DownloadEngine,
+    pub format: DownloadFormat,
+    pub playlist_mode: PlaylistMode,
+    pub output_dir: PathBuf,
+    pub embed_metadata: bool,
+    pub embed_thumbnail: bool,
+    // Converter tab
+    pub conv_files: Vec<PathBuf>,
+    pub conv_opts: ConvertOptions,
+    pub conv_same_dir: bool,
+    pub conv_custom_dir: PathBuf,
+}
+
+impl MediaStudioState {
+    pub fn new(cfg: &AppConfig, cur_dir: &Path) -> Self {
+        let out_dir = cfg
+            .downloader
+            .default_output_dir
+            .clone()
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| cur_dir.to_path_buf());
+        Self {
+            tab: StudioTab::Download,
+            urls_input: String::new(),
+            engine: DownloadEngine::Auto,
+            format: cfg.downloader.default_format,
+            playlist_mode: cfg.downloader.default_playlist_mode,
+            output_dir: out_dir.clone(),
+            embed_metadata: cfg.downloader.embed_metadata,
+            embed_thumbnail: cfg.downloader.embed_thumbnail,
+            conv_files: Vec::new(),
+            conv_opts: ConvertOptions::default(),
+            conv_same_dir: true,
+            conv_custom_dir: out_dir,
+        }
+    }
+}
+
+pub enum StudioPaneAction {
+    None,
+    BackToMusic,
+    StartDownloads { jobs: Vec<DownloadJobRequest> },
+    StartConversions { jobs: Vec<ConvertJobRequest> },
+    RecheckTools,
+    InstallTool(InstallToolTarget),
+}
+
+pub struct SettingsModalState {
+    pub tab: SettingsTab,
+    pub detected_open_explorer: Option<PathBuf>,
+    pub default_app_status: Option<(String, bool)>,
+}
+
+pub enum ActiveModal {
+    None,
+    TagEditor(TagEditorState),
+    BulkRename(BulkRenameModalState),
+    Settings(SettingsModalState),
+}
+
+pub enum ModalAction {
+    None,
+    Close,
+    SaveTags { paths: Vec<PathBuf>, patch: TagPatch },
+    GuessTagsAll { paths: Vec<PathBuf> },
+    ApplyBulkRename { preview: Vec<RenamePreviewItem> },
+    RecheckTools,
+    InstallTool(InstallToolTarget),
+    ConfigChanged {
+        theme_dirty: bool,
+        scale_dirty: bool,
+        reload_dir: bool,
+        audio_dirty: bool,
+    },
+}
+
+fn decode_cover_texture(
+    ctx: &egui::Context,
+    name: &str,
+    bytes: &[u8],
+    max_side: u32,
+) -> Option<TextureHandle> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let thumb = img.thumbnail(max_side, max_side).to_rgba8();
+    let size = [thumb.width() as usize, thumb.height() as usize];
+    let cimg = egui::ColorImage::from_rgba_unmultiplied(size, thumb.as_raw());
+    Some(ctx.load_texture(name, cimg, TextureOptions::LINEAR))
+}
+
+/// Native Win32 folder picker (`IFileOpenDialog` with `FOS_PICKFOLDERS`).
+#[cfg(windows)]
+pub fn pick_folder_dialog(title: &str, initial: Option<&Path>) -> Option<PathBuf> {
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+        COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::{
+        FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName,
+        FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+    };
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let res = (|| -> Option<PathBuf> {
+            let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
+            let opts = dlg.GetOptions().ok()?;
+            dlg.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
+                .ok()?;
+            let t = HSTRING::from(title);
+            let _ = dlg.SetTitle(PCWSTR(t.as_ptr()));
+            if let Some(dir) = initial.filter(|d| d.is_dir()) {
+                let ih = HSTRING::from(dir.to_string_lossy().as_ref());
+                if let Ok(item) =
+                    SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(ih.as_ptr()), None)
+                {
+                    let _ = dlg.SetFolder(&item);
+                }
+            }
+            dlg.Show(None).ok()?;
+            let item = dlg.GetResult().ok()?;
+            let pw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let s = pw.to_string().ok();
+            CoTaskMemFree(Some(pw.0 as *const std::ffi::c_void));
+            s.map(PathBuf::from)
+        })();
+        if hr.is_ok() {
+            CoUninitialize();
+        }
+        res
+    }
+}
+
+#[cfg(not(windows))]
+pub fn pick_folder_dialog(_title: &str, _initial: Option<&Path>) -> Option<PathBuf> {
+    None
+}
+
+/// Native Win32 image file picker for album cover art.
+#[cfg(windows)]
+pub fn pick_image_dialog() -> Option<PathBuf> {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+        COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{
+        FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, SIGDN_FILESYSPATH,
+    };
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let res = (|| -> Option<PathBuf> {
+            let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
+            let opts = dlg.GetOptions().ok()?;
+            dlg.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST).ok()?;
+            let _ = dlg.SetTitle(w!("Select Cover Art Image"));
+            let specs = [COMDLG_FILTERSPEC {
+                pszName: PCWSTR(w!("Images (*.png;*.jpg;*.jpeg;*.webp)").as_ptr()),
+                pszSpec: PCWSTR(w!("*.png;*.jpg;*.jpeg;*.webp").as_ptr()),
+            }];
+            let _ = dlg.SetFileTypes(&specs);
+            dlg.Show(None).ok()?;
+            let item = dlg.GetResult().ok()?;
+            let pw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let s = pw.to_string().ok();
+            CoTaskMemFree(Some(pw.0 as *const std::ffi::c_void));
+            s.map(PathBuf::from)
+        })();
+        if hr.is_ok() {
+            CoUninitialize();
+        }
+        res
+    }
+}
+
+#[cfg(not(windows))]
+pub fn pick_image_dialog() -> Option<PathBuf> {
+    None
+}
+
+/// Native Win32 executable picker (for custom OpenExplorer path in Preferences).
+#[cfg(windows)]
+pub fn pick_exe_dialog(title: &str) -> Option<PathBuf> {
+    use windows::core::{w, HSTRING, PCWSTR};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+        COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{
+        FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, SIGDN_FILESYSPATH,
+    };
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let res = (|| -> Option<PathBuf> {
+            let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
+            let opts = dlg.GetOptions().ok()?;
+            dlg.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST).ok()?;
+            let t = HSTRING::from(title);
+            let _ = dlg.SetTitle(PCWSTR(t.as_ptr()));
+            let specs = [COMDLG_FILTERSPEC {
+                pszName: PCWSTR(w!("Executables (*.exe)").as_ptr()),
+                pszSpec: PCWSTR(w!("*.exe").as_ptr()),
+            }];
+            let _ = dlg.SetFileTypes(&specs);
+            dlg.Show(None).ok()?;
+            let item = dlg.GetResult().ok()?;
+            let pw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let s = pw.to_string().ok();
+            CoTaskMemFree(Some(pw.0 as *const std::ffi::c_void));
+            s.map(PathBuf::from)
+        })();
+        if hr.is_ok() {
+            CoUninitialize();
+        }
+        res
+    }
+}
+
+#[cfg(not(windows))]
+pub fn pick_exe_dialog(_title: &str) -> Option<PathBuf> {
+    None
+}
+
+/// Native Win32 multi-file media picker (accepts all audio & video formats for the FFmpeg Converter).
+#[cfg(windows)]
+pub fn pick_media_files_dialog(initial: Option<&Path>) -> Vec<PathBuf> {
+    use windows::core::{w, HSTRING, PCWSTR};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+        COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{
+        FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName,
+        FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, SIGDN_FILESYSPATH,
+    };
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let res = (|| -> Vec<PathBuf> {
+            let Ok(dlg): Result<IFileOpenDialog, _> =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)
+            else {
+                return Vec::new();
+            };
+            let Ok(opts) = dlg.GetOptions() else {
+                return Vec::new();
+            };
+            if dlg
+                .SetOptions(opts | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST)
+                .is_err()
+            {
+                return Vec::new();
+            }
+            let _ = dlg.SetTitle(w!("Select Audio or Video Files to Convert"));
+            let specs = [
+                COMDLG_FILTERSPEC {
+                    pszName: PCWSTR(w!("Audio & Video (*.wav;*.flac;*.mp3;*.mp4;*.mkv;*.mov;*.webm;*.m4a;*.ogg;*.opus;*.aiff)").as_ptr()),
+                    pszSpec: PCWSTR(w!("*.wav;*.flac;*.mp3;*.mp4;*.mkv;*.mov;*.webm;*.avi;*.m4a;*.aac;*.ogg;*.opus;*.aiff;*.aif;*.wma;*.alac").as_ptr()),
+                },
+                COMDLG_FILTERSPEC {
+                    pszName: PCWSTR(w!("All Files (*.*)").as_ptr()),
+                    pszSpec: PCWSTR(w!("*.*").as_ptr()),
+                },
+            ];
+            let _ = dlg.SetFileTypes(&specs);
+            if let Some(dir) = initial.filter(|d| d.is_dir()) {
+                let ih = HSTRING::from(dir.to_string_lossy().as_ref());
+                if let Ok(item) =
+                    SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(ih.as_ptr()), None)
+                {
+                    let _ = dlg.SetFolder(&item);
+                }
+            }
+            if dlg.Show(None).is_err() {
+                return Vec::new();
+            }
+            let Ok(items) = dlg.GetResults() else {
+                return Vec::new();
+            };
+            let count = items.GetCount().unwrap_or(0);
+            let mut out = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                if let Ok(it) = items.GetItemAt(i) {
+                    if let Ok(pw) = it.GetDisplayName(SIGDN_FILESYSPATH) {
+                        if let Ok(s) = pw.to_string() {
+                            out.push(PathBuf::from(s));
+                        }
+                        CoTaskMemFree(Some(pw.0 as *const std::ffi::c_void));
+                    }
+                }
+            }
+            out
+        })();
+        if hr.is_ok() {
+            CoUninitialize();
+        }
+        res
+    }
+}
+
+#[cfg(not(windows))]
+pub fn pick_media_files_dialog(_initial: Option<&Path>) -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// Renders a Liquid Glass modal (`Order::Middle` full-screen backdrop scrim + single
+/// `Order::Foreground` Liquid Glass card & interactive UI) using the real `glass_opacity`.
+#[allow(clippy::too_many_arguments)]
+fn render_glass_modal(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    badge: Option<(&str, Color32)>,
+    width: f32,
+    height: f32,
+    t: &TahoeTheme,
+    glass_on: bool,
+    glass_opacity: f32,
+    body: impl FnOnce(&mut Ui, &mut bool),
+) -> bool {
+    let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let screen = ctx.screen_rect();
+    let max_w = (screen.width() - 28.0).max(260.0);
+    let max_h = (screen.height() - 28.0).max(220.0);
+    let w = width.min(max_w);
+    let h = height.min(max_h);
+    let card_rect = Rect::from_center_size(screen.center(), Vec2::new(w, h));
+
+    // Layer 1: Full-screen Modal Backdrop Scrim at `Order::Middle` (strictly blocks clicks/drags
+    // behind the modal while allowing the `Order::Foreground` GPU Liquid Glass card to refract it).
+    let scrim_alpha = if t.dark { 96 } else { 58 };
+    egui::Area::new(Id::new(format!("{id}_backdrop")))
+        .order(Order::Middle)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (r, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
+            ui.painter()
+                .rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha(scrim_alpha));
+            if resp.clicked() && !resp.interact_pointer_pos().is_some_and(|p| card_rect.contains(p))
+            {
+                close = true;
+            }
+        });
+
+    // Layer 2: Single `Order::Foreground` Liquid Glass Card + Interactive Modal Content
+    egui::Area::new(Id::new(format!("{id}_content")))
+        .order(Order::Foreground)
+        .fixed_pos(card_rect.min)
+        .show(ctx, |ui| {
+            theme::paint_liquid_glass_panel(
+                ui.painter(),
+                card_rect,
+                GlassDrawParams::overlay(14.0, t.dark, glass_opacity, t.surface, true),
+                t.border,
+                glass_on,
+            );
+            ui.set_clip_rect(card_rect);
+            let pad = if w < 460.0 { 12 } else { 18 };
+            let pad_f = pad as f32;
+            egui::Frame::new()
+                .fill(Color32::TRANSPARENT)
+                .inner_margin(Margin::same(pad))
+                .show(ui, |ui| {
+                    let inner_w = (w - pad_f * 2.0).max(220.0);
+                    let inner_h = (h - pad_f * 2.0).max(180.0);
+                    ui.set_min_size(Vec2::new(inner_w, inner_h));
+                    ui.set_max_size(Vec2::new(inner_w, inner_h));
+
+                    ui.horizontal(|ui| {
+                        let show_badge = badge.is_some() && w >= 520.0;
+                        let title_max = (inner_w - if show_badge { 230.0 } else { 44.0 }).max(100.0);
+                        ui.add_sized(
+                            Vec2::new(title_max, 24.0),
+                            egui::Label::new(RichText::new(title).size(15.5).strong().color(t.text))
+                                .truncate(),
+                        );
+                        if show_badge {
+                            if let Some((b_txt, b_col)) = badge {
+                                ui.add_space(4.0);
+                                let bw = (b_txt.len() as f32 * 6.2 + 16.0).clamp(56.0, 210.0);
+                                let (br, _) =
+                                    ui.allocate_exact_size(Vec2::new(bw, 20.0), egui::Sense::hover());
+                                theme::paint_squircle_filled(
+                                    ui.painter(),
+                                    br,
+                                    10.0,
+                                    b_col.gamma_multiply(0.20),
+                                );
+                                ui.painter().text(
+                                    br.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    b_txt,
+                                    egui::FontId::proportional(11.0),
+                                    b_col,
+                                );
+                            }
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let (cr, cresp) =
+                                ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::click());
+                            if cresp.hovered() {
+                                theme::paint_squircle_filled(ui.painter(), cr, 6.0, t.foreground);
+                            }
+                            theme::draw_sf(ui.painter(), SfSymbol::Xmark, cr, 14.0, t.secondary);
+                            if cresp.clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+
+                    ui.add_space(6.0);
+                    let sy = ui.cursor().top();
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(card_rect.left() + pad_f, sy),
+                            Pos2::new(card_rect.right() - pad_f, sy),
+                        ],
+                        Stroke::new(1.0, t.border.gamma_multiply(0.65)),
+                    );
+                    ui.add_space(8.0);
+
+                    body(ui, &mut close);
+                });
+        });
+
+    close
+}
+
+fn primary_button(
+    ui: &mut Ui,
+    label: &str,
+    t: &TahoeTheme,
+    enabled: bool,
+    glass_on: bool,
+    glass_op: f32,
+) -> egui::Response {
+    let font = egui::FontId::proportional(12.0);
+    let tw = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE)
+        .size()
+        .x;
+    let w = (tw + 28.0).max(76.0);
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(w, 28.0),
+        if enabled { egui::Sense::click() } else { egui::Sense::hover() },
+    );
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if enabled {
+        theme::paint_tahoe_glass_capsule(
+            ui.painter(),
+            rect,
+            resp.hovered(),
+            false,
+            true,
+            t,
+            glass_on,
+            glass_op,
+        );
+    } else {
+        let rad = CornerRadius::same(14);
+        ui.painter().rect_filled(
+            rect,
+            rad,
+            if t.dark {
+                Color32::from_white_alpha(14)
+            } else {
+                Color32::from_black_alpha(14)
+            },
+        );
+    }
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        font,
+        if enabled { Color32::WHITE } else { t.secondary },
+    );
+    resp
+}
+
+fn settings_label(ui: &mut Ui, width: f32, text: &str, t: &TahoeTheme) {
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, 26.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.label(RichText::new(text).size(12.5).color(t.text));
+        },
+    );
+}
+
+fn secondary_button(
+    ui: &mut Ui,
+    label: &str,
+    t: &TahoeTheme,
+    glass_on: bool,
+    glass_op: f32,
+) -> egui::Response {
+    let font = egui::FontId::proportional(12.0);
+    let tw = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), t.text)
+        .size()
+        .x;
+    let w = (tw + 24.0).max(66.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), egui::Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    theme::paint_tahoe_glass_capsule(
+        ui.painter(),
+        rect,
+        resp.hovered(),
+        false,
+        false,
+        t,
+        glass_on,
+        glass_op,
+    );
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        font,
+        if resp.hovered() {
+            t.text
+        } else {
+            t.text.gamma_multiply(0.90)
+        },
+    );
+    resp
+}
+
+/// Renders the full-pane Download | Convert view directly inside the main window pane.
+#[allow(clippy::too_many_arguments)]
+pub fn render_media_studio_pane(
+    ui: &mut Ui,
+    ms: &mut MediaStudioState,
+    cur_dir: &Path,
+    selected_paths: &[PathBuf],
+    downloader: &DownloadManager,
+    converter: &ConverterManager,
+    tool_status: &ToolStatus,
+    tool_probing: bool,
+    tool_installer: &ToolInstaller,
+    t: &TahoeTheme,
+    glass_on: bool,
+    glass_op: f32,
+) -> StudioPaneAction {
+    let mut action = StudioPaneAction::None;
+    let dl_snap = downloader.snapshot();
+    let cv_snap = converter.snapshot();
+    let inst_snap = tool_installer.snapshot();
+
+    egui::Frame::new()
+        .inner_margin(Margin::symmetric(16, 10))
+        .show(ui, |ui| {
+            // Top bar: Clean segmented `Download | Convert` switcher on left, `Re-check` + `Music` pills on right
+            ui.horizontal(|ui| {
+                ui.set_height(32.0);
+
+                let active_sub = match ms.tab {
+                    StudioTab::Download => 0,
+                    StudioTab::Convert => 1,
+                };
+                let badge_sub = if dl_snap.active {
+                    Some(0)
+                } else if cv_snap.active {
+                    Some(1)
+                } else {
+                    None
+                };
+                let (_, clicked_sub) = theme::draw_segmented_glass_tabs(
+                    ui,
+                    Id::new("studio_subtabs"),
+                    &[
+                        (SfSymbol::ArrowDownCircle, "Download"),
+                        (SfSymbol::ArrowTrianglehead2Clockwise, "Convert"),
+                    ],
+                    active_sub,
+                    badge_sub,
+                    220.0,
+                    28.0,
+                    t,
+                );
+                if let Some(i) = clicked_sub {
+                    ms.tab = if i == 0 {
+                        StudioTab::Download
+                    } else {
+                        StudioTab::Convert
+                    };
+                }
+
+                if dl_snap.active {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(format!("{} {}", dl_snap.active_engine, dl_snap.progress_badge()))
+                            .size(11.5)
+                            .strong()
+                            .color(t.success),
+                    );
+                } else if cv_snap.active {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(format!("FFmpeg {:.0}%", cv_snap.progress * 100.0))
+                            .size(11.5)
+                            .strong()
+                            .color(t.success),
+                    );
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if theme::draw_glass_capsule_button(
+                        ui,
+                        Id::new("studio_back_music"),
+                        Some(SfSymbol::MusicNote),
+                        "Music",
+                        26.0,
+                        false,
+                        false,
+                        t,
+                        glass_on,
+                        glass_op,
+                    )
+                    .clicked()
+                    {
+                        action = StudioPaneAction::BackToMusic;
+                    }
+
+                    let recheck_lbl = if tool_probing { "Checking…" } else { "Re-check" };
+                    if theme::draw_glass_capsule_button(
+                        ui,
+                        Id::new("studio_recheck_btn"),
+                        Some(SfSymbol::ArrowCounterclockwise),
+                        recheck_lbl,
+                        26.0,
+                        false,
+                        false,
+                        t,
+                        glass_on,
+                        glass_op,
+                    )
+                    .clicked()
+                        && !tool_probing
+                    {
+                        action = StudioPaneAction::RecheckTools;
+                    }
+                });
+            });
+
+            // Missing-Tools Banner (ONLY shown when any CLI tool is missing!)
+            if tool_status.any_missing() {
+                ui.add_space(8.0);
+                let mut missing = Vec::with_capacity(3);
+                if !tool_status.ffmpeg_ok {
+                    missing.push("FFmpeg");
+                }
+                if !tool_status.ytdlp_ok {
+                    missing.push("yt-dlp");
+                }
+                if !tool_status.spotdl_ok {
+                    missing.push("spotDL");
+                }
+                let missing_lbl = format!("Missing: {}", missing.join(", "));
+
+                egui::Frame::new()
+                    .fill(t.warning.gamma_multiply(0.08))
+                    .corner_radius(CornerRadius::same(12))
+                    .stroke(Stroke::new(1.0, t.warning.gamma_multiply(0.32)))
+                    .inner_margin(Margin::symmetric(12, 7))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.set_height(28.0);
+                            ui.label(
+                                RichText::new(&missing_lbl)
+                                    .size(12.0)
+                                    .strong()
+                                    .color(t.text),
+                            );
+                            if inst_snap.active && !inst_snap.status_line.is_empty() {
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new(&inst_snap.status_line)
+                                        .size(11.5)
+                                        .color(t.secondary),
+                                );
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let btn_lbl = if inst_snap.active { "Installing…" } else { "Install" };
+                                if primary_button(
+                                    ui,
+                                    btn_lbl,
+                                    t,
+                                    !inst_snap.active,
+                                    glass_on,
+                                    glass_op,
+                                )
+                                .clicked()
+                                    && !inst_snap.active
+                                {
+                                    action =
+                                        StudioPaneAction::InstallTool(InstallToolTarget::AllMissing);
+                                }
+                            });
+                        });
+                    });
+            }
+
+            ui.add_space(10.0);
+
+            match ms.tab {
+                // -------------------------------------------------------------
+                // SUB-TAB 1: DOWNLOADER (yt-dlp / spotDL)
+                // -------------------------------------------------------------
+                StudioTab::Download => {
+                    ui.label(RichText::new("URLs").size(12.0).color(t.secondary));
+                    ui.add_space(4.0);
+                    ui.add_sized(
+                        Vec2::new(ui.available_width(), 92.0),
+                        egui::TextEdit::multiline(&mut ms.urls_input)
+                            .id(Id::new("studio_urls_input"))
+                            .hint_text("https://..."),
+                    );
+                    ui.add_space(10.0);
+
+                    // Crisp vertically centered Engine / Format / Playlist controls
+                    let wide_opts = ui.available_width() >= 520.0;
+                    if wide_opts {
+                        ui.horizontal(|ui| {
+                            ui.set_height(26.0);
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(RichText::new("Engine").size(12.0).color(t.secondary));
+                            egui::ComboBox::from_id_salt("dl_eng_cb")
+                                .selected_text(ms.engine.label())
+                                .show_ui(ui, |ui| {
+                                    for e in DownloadEngine::ALL {
+                                        ui.selectable_value(&mut ms.engine, *e, e.label());
+                                    }
+                                });
+                            ui.add_space(10.0);
+                            ui.label(RichText::new("Format").size(12.0).color(t.secondary));
+                            egui::ComboBox::from_id_salt("dl_fmt_cb")
+                                .selected_text(ms.format.label())
+                                .show_ui(ui, |ui| {
+                                    for f in DownloadFormat::ALL {
+                                        ui.selectable_value(&mut ms.format, *f, f.label());
+                                    }
+                                });
+                            ui.add_space(10.0);
+                            ui.label(RichText::new("Playlist").size(12.0).color(t.secondary));
+                            egui::ComboBox::from_id_salt("dl_pl_cb")
+                                .selected_text(ms.playlist_mode.label())
+                                .show_ui(ui, |ui| {
+                                    for pm in PlaylistMode::ALL {
+                                        ui.selectable_value(&mut ms.playlist_mode, *pm, pm.label());
+                                    }
+                                });
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.set_height(26.0);
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(RichText::new("Engine").size(12.0).color(t.secondary));
+                            egui::ComboBox::from_id_salt("dl_eng_cb")
+                                .selected_text(ms.engine.label())
+                                .show_ui(ui, |ui| {
+                                    for e in DownloadEngine::ALL {
+                                        ui.selectable_value(&mut ms.engine, *e, e.label());
+                                    }
+                                });
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("Format").size(12.0).color(t.secondary));
+                            egui::ComboBox::from_id_salt("dl_fmt_cb")
+                                .selected_text(ms.format.label())
+                                .show_ui(ui, |ui| {
+                                    for f in DownloadFormat::ALL {
+                                        ui.selectable_value(&mut ms.format, *f, f.label());
+                                    }
+                                });
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.set_height(26.0);
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(RichText::new("Playlist").size(12.0).color(t.secondary));
+                            egui::ComboBox::from_id_salt("dl_pl_cb")
+                                .selected_text(ms.playlist_mode.label())
+                                .show_ui(ui, |ui| {
+                                    for pm in PlaylistMode::ALL {
+                                        ui.selectable_value(&mut ms.playlist_mode, *pm, pm.label());
+                                    }
+                                });
+                        });
+                    }
+                    ui.add_space(8.0);
+
+                    ui.horizontal(|ui| {
+                        ui.set_height(24.0);
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        ui.checkbox(&mut ms.embed_metadata, "Embed Metadata");
+                        ui.checkbox(&mut ms.embed_thumbnail, "Embed Cover Art");
+                    });
+                    ui.add_space(8.0);
+
+                    ui.horizontal(|ui| {
+                        ui.set_height(28.0);
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(RichText::new("Folder").size(12.0).color(t.secondary));
+                        let mut dir_str = ms.output_dir.display().to_string();
+                        let edit_w = (ui.available_width() - 170.0).max(120.0);
+                        if ui
+                            .add_sized(
+                                Vec2::new(edit_w, 26.0),
+                                egui::TextEdit::singleline(&mut dir_str)
+                                    .id(Id::new("studio_dl_dir")),
+                            )
+                            .changed()
+                        {
+                            ms.output_dir = PathBuf::from(dir_str);
+                        }
+                        if secondary_button(ui, "Current", t, glass_on, glass_op).clicked() {
+                            ms.output_dir = cur_dir.to_path_buf();
+                        }
+                        if secondary_button(ui, "Browse…", t, glass_on, glass_op).clicked() {
+                            if let Some(p) =
+                                pick_folder_dialog("Select Download Folder", Some(&ms.output_dir))
+                            {
+                                ms.output_dir = p;
+                            }
+                        }
+                    });
+                    ui.add_space(10.0);
+
+                    paint_progress_bar(ui, dl_snap.progress, t);
+                    let status_txt = if let Some((c, tot)) = dl_snap.playlist_item {
+                        format!("Item {c}/{tot} · {}", dl_snap.status_line)
+                    } else {
+                        dl_snap.status_line.clone()
+                    };
+                    if !status_txt.trim().is_empty() {
+                        ui.add_space(5.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(status_txt).size(12.0).color(t.secondary),
+                            )
+                            .truncate(),
+                        );
+                    }
+                    ui.add_space(8.0);
+
+                    let log_h = (ui.available_height() - 48.0).max(100.0);
+                    paint_log_console(ui, "dl_log_scroll", log_h, &dl_snap.logs, t);
+
+                    ui.add_space(8.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let urls: Vec<String> = ms
+                            .urls_input
+                            .lines()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect();
+                        if primary_button(ui, "Download", t, !urls.is_empty(), glass_on, glass_op)
+                            .clicked()
+                            && !urls.is_empty()
+                        {
+                            let jobs = urls
+                                .into_iter()
+                                .map(|url| DownloadJobRequest {
+                                    url,
+                                    engine: ms.engine,
+                                    format: ms.format,
+                                    playlist_mode: ms.playlist_mode,
+                                    output_dir: ms.output_dir.clone(),
+                                    embed_metadata: ms.embed_metadata,
+                                    embed_thumbnail: ms.embed_thumbnail,
+                                })
+                                .collect();
+                            ms.urls_input.clear();
+                            action = StudioPaneAction::StartDownloads { jobs };
+                        }
+                        if dl_snap.active
+                            && secondary_button(ui, "Cancel", t, glass_on, glass_op).clicked()
+                        {
+                            downloader.cancel_current();
+                        }
+                    });
+                }
+
+                // -------------------------------------------------------------
+                // SUB-TAB 2: FFMPEG CONVERTER
+                // -------------------------------------------------------------
+                StudioTab::Convert => {
+                    ui.horizontal(|ui| {
+                        ui.set_height(28.0);
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if secondary_button(ui, "Add Files…", t, glass_on, glass_op).clicked() {
+                            let picked = pick_media_files_dialog(Some(cur_dir));
+                            for p in picked {
+                                if !ms.conv_files.contains(&p) {
+                                    ms.conv_files.push(p);
+                                }
+                            }
+                        }
+                        if !selected_paths.is_empty() {
+                            let add_lbl = if selected_paths.len() > 1 {
+                                format!("Add Selected ({})", selected_paths.len())
+                            } else {
+                                "Add Selected".to_string()
+                            };
+                            if secondary_button(ui, &add_lbl, t, glass_on, glass_op).clicked() {
+                                for p in selected_paths {
+                                    if !ms.conv_files.contains(p) {
+                                        ms.conv_files.push(p.clone());
+                                    }
+                                }
+                            }
+                        }
+                        if !ms.conv_files.is_empty()
+                            && secondary_button(ui, "Clear", t, glass_on, glass_op).clicked()
+                        {
+                            ms.conv_files.clear();
+                        }
+                    });
+                    ui.add_space(8.0);
+
+                    // Drop-target queue container
+                    egui::Frame::new()
+                        .fill(t.background.gamma_multiply(0.75))
+                        .corner_radius(CornerRadius::same(10))
+                        .stroke(Stroke::new(1.0, t.border))
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("conv_files_scroll")
+                                .max_height(116.0)
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    if ms.conv_files.is_empty() {
+                                        ui.add_space(18.0);
+                                        ui.vertical_centered(|ui| {
+                                            ui.label(
+                                                RichText::new("Drop files here")
+                                                    .size(12.0)
+                                                    .color(t.secondary),
+                                            );
+                                        });
+                                        ui.add_space(18.0);
+                                    } else {
+                                        let mut rm_idx = None;
+                                        for (i, p) in ms.conv_files.iter().enumerate() {
+                                            ui.horizontal(|ui| {
+                                                let name = p
+                                                    .file_name()
+                                                    .and_then(|s| s.to_str())
+                                                    .unwrap_or("file");
+                                                let ext = p
+                                                    .extension()
+                                                    .and_then(|s| s.to_str())
+                                                    .unwrap_or("")
+                                                    .to_ascii_uppercase();
+                                                let lbl_w = (ui.available_width() - 32.0).max(120.0);
+                                                ui.add_sized(
+                                                    Vec2::new(lbl_w, 20.0),
+                                                    egui::Label::new(
+                                                        RichText::new(format!("[{ext}] {name}"))
+                                                            .size(12.0)
+                                                            .color(t.text),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                                if ui.small_button("×").clicked() {
+                                                    rm_idx = Some(i);
+                                                }
+                                            });
+                                        }
+                                        if let Some(i) = rm_idx {
+                                            ms.conv_files.remove(i);
+                                        }
+                                    }
+                                });
+                        });
+                    ui.add_space(10.0);
+
+                    // Crisp vertically centered Target / Bitrate / Rate / Channels controls
+                    let wide_conv = ui.available_width() >= 660.0;
+                    if wide_conv {
+                        ui.horizontal(|ui| {
+                            ui.set_height(26.0);
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(RichText::new("Format").size(12.0).color(t.secondary));
+                            egui::ComboBox::from_id_salt("conv_fmt_cb")
+                                .selected_text(ms.conv_opts.format.label())
+                                .show_ui(ui, |ui| {
+                                    for f in ConvertFormat::ALL {
+                                        ui.selectable_value(&mut ms.conv_opts.format, *f, f.label());
+                                    }
+                                });
+                            if ms.conv_opts.format.uses_audio_bitrate() {
+                                ui.add_space(8.0);
+                                ui.label(RichText::new("Bitrate").size(12.0).color(t.secondary));
+                                egui::ComboBox::from_id_salt("conv_br_cb")
+                                    .selected_text(ms.conv_opts.bitrate.label())
+                                    .show_ui(ui, |ui| {
+                                        for b in AudioBitrate::ALL {
+                                            ui.selectable_value(
+                                                &mut ms.conv_opts.bitrate,
+                                                *b,
+                                                b.label(),
+                                            );
+                                        }
+                                    });
+                            }
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("Rate").size(12.0).color(t.secondary));
+                            egui::ComboBox::from_id_salt("conv_sr_cb")
+                                .selected_text(ms.conv_opts.sample_rate.label())
+                                .show_ui(ui, |ui| {
+                                    for sr in SampleRateOption::ALL {
+                                        ui.selectable_value(
+                                            &mut ms.conv_opts.sample_rate,
+                                            *sr,
+                                            sr.label(),
+                                        );
+                                    }
+                                });
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("Channels").size(12.0).color(t.secondary));
+                            egui::ComboBox::from_id_salt("conv_ch_cb")
+                                .selected_text(ms.conv_opts.channels.label())
+                                .show_ui(ui, |ui| {
+                                    for ch in ChannelsOption::ALL {
+                                        ui.selectable_value(
+                                            &mut ms.conv_opts.channels,
+                                            *ch,
+                                            ch.label(),
+                                        );
+                                    }
+                                });
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.set_height(26.0);
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(RichText::new("Format").size(12.0).color(t.secondary));
+                            egui::ComboBox::from_id_salt("conv_fmt_cb")
+                                .selected_text(ms.conv_opts.format.label())
+                                .show_ui(ui, |ui| {
+                                    for f in ConvertFormat::ALL {
+                                        ui.selectable_value(&mut ms.conv_opts.format, *f, f.label());
+                                    }
+                                });
+                            if ms.conv_opts.format.uses_audio_bitrate() {
+                                ui.add_space(8.0);
+                                ui.label(RichText::new("Bitrate").size(12.0).color(t.secondary));
+                                egui::ComboBox::from_id_salt("conv_br_cb")
+                                    .selected_text(ms.conv_opts.bitrate.label())
+                                    .show_ui(ui, |ui| {
+                                        for b in AudioBitrate::ALL {
+                                            ui.selectable_value(
+                                                &mut ms.conv_opts.bitrate,
+                                                *b,
+                                                b.label(),
+                                            );
+                                        }
+                                    });
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.set_height(26.0);
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(RichText::new("Rate").size(12.0).color(t.secondary));
+                            egui::ComboBox::from_id_salt("conv_sr_cb")
+                                .selected_text(ms.conv_opts.sample_rate.label())
+                                .show_ui(ui, |ui| {
+                                    for sr in SampleRateOption::ALL {
+                                        ui.selectable_value(
+                                            &mut ms.conv_opts.sample_rate,
+                                            *sr,
+                                            sr.label(),
+                                        );
+                                    }
+                                });
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("Channels").size(12.0).color(t.secondary));
+                            egui::ComboBox::from_id_salt("conv_ch_cb")
+                                .selected_text(ms.conv_opts.channels.label())
+                                .show_ui(ui, |ui| {
+                                    for ch in ChannelsOption::ALL {
+                                        ui.selectable_value(
+                                            &mut ms.conv_opts.channels,
+                                            *ch,
+                                            ch.label(),
+                                        );
+                                    }
+                                });
+                        });
+                    }
+                    ui.add_space(8.0);
+
+                    ui.horizontal(|ui| {
+                        ui.set_height(24.0);
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        ui.checkbox(&mut ms.conv_opts.loudnorm, "Normalize (-14 LUFS)");
+                        ui.checkbox(&mut ms.conv_opts.preserve_metadata, "Keep Metadata");
+                    });
+                    ui.add_space(8.0);
+
+                    ui.horizontal(|ui| {
+                        ui.set_height(28.0);
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.checkbox(&mut ms.conv_same_dir, "Same folder as source");
+                        if !ms.conv_same_dir {
+                            let mut ds = ms.conv_custom_dir.display().to_string();
+                            let edit_w = (ui.available_width() - 96.0).max(120.0);
+                            if ui
+                                .add_sized(
+                                    Vec2::new(edit_w, 26.0),
+                                    egui::TextEdit::singleline(&mut ds)
+                                        .id(Id::new("studio_conv_dir")),
+                                )
+                                .changed()
+                            {
+                                ms.conv_custom_dir = PathBuf::from(ds);
+                            }
+                            if secondary_button(ui, "Browse…", t, glass_on, glass_op).clicked() {
+                                if let Some(p) = pick_folder_dialog(
+                                    "Select Output Folder",
+                                    Some(&ms.conv_custom_dir),
+                                ) {
+                                    ms.conv_custom_dir = p;
+                                }
+                            }
+                        }
+                    });
+                    ui.add_space(10.0);
+
+                    paint_progress_bar(ui, cv_snap.progress, t);
+                    if !cv_snap.status_line.trim().is_empty() {
+                        ui.add_space(5.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&cv_snap.status_line)
+                                    .size(12.0)
+                                    .color(t.secondary),
+                            )
+                            .truncate(),
+                        );
+                    }
+                    ui.add_space(8.0);
+
+                    let log_h = (ui.available_height() - 48.0).max(90.0);
+                    paint_log_console(ui, "conv_log_scroll", log_h, &cv_snap.logs, t);
+
+                    ui.add_space(8.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let can_go = !ms.conv_files.is_empty();
+                        let lbl = if ms.conv_files.len() > 1 {
+                            format!("Convert ({})", ms.conv_files.len())
+                        } else {
+                            "Convert".to_string()
+                        };
+                        if primary_button(ui, &lbl, t, can_go, glass_on, glass_op).clicked()
+                            && can_go
+                        {
+                            let mut opts = ms.conv_opts.clone();
+                            opts.output_dir = if ms.conv_same_dir {
+                                None
+                            } else {
+                                Some(ms.conv_custom_dir.clone())
+                            };
+                            let jobs = ms
+                                .conv_files
+                                .iter()
+                                .map(|p| ConvertJobRequest {
+                                    input_path: p.clone(),
+                                    options: opts.clone(),
+                                })
+                                .collect();
+                            action = StudioPaneAction::StartConversions { jobs };
+                        }
+                        if cv_snap.active
+                            && secondary_button(ui, "Cancel", t, glass_on, glass_op).clicked()
+                        {
+                            converter.cancel_current();
+                        }
+                    });
+                }
+            }
+        });
+
+    action
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_active_modal(
+    ctx: &egui::Context,
+    modal: &mut ActiveModal,
+    cfg: &mut AppConfig,
+    tool_status: &ToolStatus,
+    tool_probing: bool,
+    tool_installer: &ToolInstaller,
+    t: &TahoeTheme,
+) -> ModalAction {
+    let mut action = ModalAction::None;
+    let glass_on = cfg.liquid_glass;
+    let glass_op = cfg.glass_opacity;
+
+    match modal {
+        ActiveModal::None => {}
+
+        // =====================================================================
+        // 1. TAG EDITOR MODAL (WAV Dual-Tag + Online Lookup + Auto BPM & Key)
+        // =====================================================================
+        ActiveModal::TagEditor(st) => {
+            st.poll_async(ctx);
+            let is_searching = st.lookup_async.lock().map(|g| g.searching).unwrap_or(false);
+            let is_cover_dl = st.lookup_async.lock().map(|g| g.cover_downloading).unwrap_or(false);
+            let is_analyzing = st.analyze_async.lock().map(|g| g.running).unwrap_or(false);
+
+            let count = st.paths.len();
+            let title = if count == 1 {
+                format!(
+                    "Tag Editor — {}",
+                    st.paths[0].file_name().and_then(|s| s.to_str()).unwrap_or("")
+                )
+            } else {
+                format!("Batch Tag Editor ({count} Tracks)")
+            };
+            let badge = if st.has_wav {
+                Some(("WAV Dual-Tag (ID3v2 + RIFF INFO)", t.accent))
+            } else {
+                None
+            };
+
+            let modal_h = if st.lookup_expanded { 640.0 } else { 540.0 };
+            let close = render_glass_modal(
+                ctx,
+                "tag_editor",
+                &title,
+                badge,
+                730.0,
+                modal_h,
+                t,
+                glass_on,
+                glass_op,
+                |ui, close_flag| {
+                    let single = st.paths.len() == 1;
+                    let scroll_h = (ui.available_height() - 42.0).max(160.0);
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("tag_editor_scroll")
+                        .max_height(scroll_h)
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+
+                            // Online Lookup Strip (Genius / iTunes / Deezer)
+                            egui::Frame::new()
+                                .fill(t.background.gamma_multiply(0.55))
+                                .corner_radius(CornerRadius::same(9))
+                                .stroke(Stroke::new(1.0, t.border.gamma_multiply(0.8)))
+                                .inner_margin(Margin::symmetric(10, 7))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let q_w = (ui.available_width() - 102.0).max(120.0);
+                                        let q_resp = ui.add_sized(
+                                            Vec2::new(q_w, 24.0),
+                                            egui::TextEdit::singleline(&mut st.lookup_query)
+                                                .hint_text("Online Lookup (Genius / iTunes / Deezer)…"),
+                                        );
+                                        let enter_q = q_resp.lost_focus()
+                                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                        let lbl = if is_searching { "Searching…" } else { "Search" };
+                                        if (secondary_button(ui, lbl, t, glass_on, glass_op).clicked() || enter_q)
+                                            && !is_searching
+                                        {
+                                            st.trigger_lookup(&cfg.genius_api_token, ctx);
+                                        }
+                                    });
+
+                                    if let Some(ref err) = st.lookup_error {
+                                        ui.add_space(4.0);
+                                        ui.label(RichText::new(err).size(11.5).color(t.warning));
+                                    }
+                                    if is_cover_dl {
+                                        ui.add_space(3.0);
+                                        ui.label(
+                                            RichText::new("Downloading high-res cover art…")
+                                                .size(11.5)
+                                                .color(t.accent),
+                                        );
+                                    }
+
+                                    if !st.lookup_results.is_empty() {
+                                        ui.add_space(6.0);
+                                        let mut apply_idx: Option<usize> = None;
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("tag_lookup_results")
+                                            .max_height(136.0)
+                                            .show(ui, |ui| {
+                                                ui.set_min_width(ui.available_width());
+                                                for (i, m) in st.lookup_results.iter().enumerate() {
+                                                    ui.horizontal(|ui| {
+                                                        let (th_r, _) = ui.allocate_exact_size(
+                                                            Vec2::splat(34.0),
+                                                            egui::Sense::hover(),
+                                                        );
+                                                        theme::paint_squircle_filled(
+                                                            ui.painter(),
+                                                            th_r,
+                                                            6.0,
+                                                            t.surface,
+                                                        );
+                                                        if let Some(Some(tex)) = st.lookup_thumbs.get(i) {
+                                                            ui.painter().image(
+                                                                tex.id(),
+                                                                th_r.shrink(1.0),
+                                                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                                                Color32::WHITE,
+                                                            );
+                                                        } else {
+                                                            theme::draw_sf(
+                                                                ui.painter(),
+                                                                SfSymbol::MusicNote,
+                                                                th_r,
+                                                                16.0,
+                                                                t.secondary,
+                                                            );
+                                                        }
+
+                                                        // Source pill badge
+                                                        let src_col = match m.source {
+                                                            LookupSource::Genius => Color32::from_rgb(0xFF, 0xD6, 0x0A),
+                                                            LookupSource::ITunes => t.accent,
+                                                            LookupSource::Deezer => Color32::from_rgb(0xBF, 0x5A, 0xF2),
+                                                        };
+                                                        let (sb_r, _) = ui.allocate_exact_size(
+                                                            Vec2::new(52.0, 18.0),
+                                                            egui::Sense::hover(),
+                                                        );
+                                                        theme::paint_squircle_filled(
+                                                            ui.painter(),
+                                                            sb_r,
+                                                            6.0,
+                                                            src_col.gamma_multiply(0.18),
+                                                        );
+                                                        ui.painter().text(
+                                                            sb_r.center(),
+                                                            egui::Align2::CENTER_CENTER,
+                                                            m.source.label(),
+                                                            egui::FontId::proportional(10.5),
+                                                            src_col,
+                                                        );
+
+                                                        let info_w = (ui.available_width() - 68.0).max(100.0);
+                                                        ui.vertical(|ui| {
+                                                            ui.set_max_width(info_w);
+                                                            ui.spacing_mut().item_spacing.y = 0.0;
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(format!("{} — {}", m.title, m.artist))
+                                                                        .size(12.0)
+                                                                        .strong()
+                                                                        .color(t.text),
+                                                                )
+                                                                .truncate(),
+                                                            );
+                                                            let mut meta_parts = Vec::new();
+                                                            if !m.album.is_empty() {
+                                                                meta_parts.push(m.album.as_str());
+                                                            }
+                                                            if !m.year.is_empty() {
+                                                                meta_parts.push(m.year.as_str());
+                                                            }
+                                                            if !m.genre.is_empty() {
+                                                                meta_parts.push(m.genre.as_str());
+                                                            }
+                                                            let sub_line = meta_parts.join(" · ");
+                                                            if !sub_line.is_empty() {
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        RichText::new(sub_line)
+                                                                            .size(10.5)
+                                                                            .color(t.secondary),
+                                                                    )
+                                                                    .truncate(),
+                                                                );
+                                                            }
+                                                        });
+
+                                                        ui.with_layout(
+                                                            Layout::right_to_left(Align::Center),
+                                                            |ui| {
+                                                                if ui.small_button("Apply").clicked() {
+                                                                    apply_idx = Some(i);
+                                                                }
+                                                            },
+                                                        );
+                                                    });
+                                                    ui.add_space(3.0);
+                                                }
+                                            });
+                                        if let Some(i) = apply_idx {
+                                            if let Some(m) = st.lookup_results.get(i).cloned() {
+                                                st.apply_match(&m, ctx);
+                                            }
+                                        }
+                                    }
+                                });
+
+                            ui.add_space(10.0);
+
+                            // Main Tag Editor Columns
+                            ui.horizontal_top(|ui| {
+                                // Left column: Cover Art + Quick Actions
+                                ui.vertical(|ui| {
+                                    ui.set_width(136.0);
+                                    let (art_r, _) =
+                                        ui.allocate_exact_size(Vec2::splat(124.0), egui::Sense::hover());
+                                    theme::paint_squircle_filled(
+                                        ui.painter(),
+                                        art_r,
+                                        12.0,
+                                        t.background.gamma_multiply(0.85),
+                                    );
+                                    theme::paint_squircle_stroke(
+                                        ui.painter(),
+                                        art_r,
+                                        12.0,
+                                        Stroke::new(1.0, t.border),
+                                    );
+                                    if let Some(ref tex) = st.cover_tex {
+                                        ui.painter().image(
+                                            tex.id(),
+                                            art_r.shrink(2.0),
+                                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                            Color32::WHITE,
+                                        );
+                                    } else {
+                                        theme::draw_sf(
+                                            ui.painter(),
+                                            SfSymbol::MusicNote,
+                                            art_r,
+                                            40.0,
+                                            t.secondary.gamma_multiply(0.55),
+                                        );
+                                    }
+                                    ui.add_space(8.0);
+                                    if secondary_button(ui, "Choose Art…", t, glass_on, glass_op).clicked() {
+                                        if let Some(img_path) = pick_image_dialog() {
+                                            if let Ok(bytes) = std::fs::read(&img_path) {
+                                                st.cover_tex = decode_cover_texture(
+                                                    ctx,
+                                                    "opensound_cover_preview",
+                                                    &bytes,
+                                                    256,
+                                                );
+                                                st.cover_bytes = Some(bytes);
+                                                st.cover_changed = true;
+                                            }
+                                        }
+                                    }
+                                    ui.add_space(4.0);
+                                    if st.cover_bytes.is_some()
+                                        && secondary_button(ui, "Remove Art", t, glass_on, glass_op).clicked()
+                                    {
+                                        st.cover_bytes = None;
+                                        st.cover_tex = None;
+                                        st.cover_changed = true;
+                                    }
+                                    ui.add_space(8.0);
+                                    let detect_lbl = if is_analyzing {
+                                        "Analyzing…"
+                                    } else {
+                                        "Detect BPM & Key"
+                                    };
+                                    if secondary_button(ui, detect_lbl, t, glass_on, glass_op).clicked()
+                                        && !is_analyzing
+                                    {
+                                        st.trigger_bpm_key_detect(ctx);
+                                    }
+                                    if let Some(ref msg) = st.analyze_status {
+                                        ui.add_space(3.0);
+                                        ui.label(
+                                            RichText::new(msg)
+                                                .size(11.0)
+                                                .color(if msg.starts_with("Detected") {
+                                                    t.success
+                                                } else {
+                                                    t.secondary
+                                                }),
+                                        );
+                                    }
+                                    ui.add_space(6.0);
+                                    if secondary_button(ui, "Guess from Name", t, glass_on, glass_op).clicked() {
+                                        if single {
+                                            let g = tags::guess_tags_from_filename(&st.paths[0]);
+                                            if let Some(v) = g.title { st.title = v; st.touched[0] = true; }
+                                            if let Some(v) = g.artist { st.artist = v; st.touched[1] = true; }
+                                            if let Some(v) = g.track { st.track = v; st.touched[4] = true; }
+                                            if let Some(v) = g.genre { st.genre = v; st.touched[7] = true; }
+                                        } else {
+                                            action = ModalAction::GuessTagsAll {
+                                                paths: st.paths.clone(),
+                                            };
+                                            *close_flag = true;
+                                        }
+                                    }
+                                });
+
+                                ui.add_space(12.0);
+
+                                // Right column: Tag fields
+                                ui.vertical(|ui| {
+                                    let field_w = (ui.available_width() - 92.0).max(140.0);
+                                    let mixed = st.mixed;
+                                    let row = |ui: &mut Ui,
+                                               touched: &mut [bool; 11],
+                                               label: &str,
+                                               idx: usize,
+                                               val: &mut String| {
+                                        ui.horizontal(|ui| {
+                                            ui.add_sized(
+                                                Vec2::new(82.0, 24.0),
+                                                egui::Label::new(
+                                                    RichText::new(label).size(12.5).color(t.secondary),
+                                                ),
+                                            );
+                                            let hint = if !single && mixed[idx] && !touched[idx] {
+                                                "<keep existing>"
+                                            } else {
+                                                ""
+                                            };
+                                            let resp = ui.add_sized(
+                                                Vec2::new(field_w, 24.0),
+                                                egui::TextEdit::singleline(val).hint_text(hint),
+                                            );
+                                            if resp.changed() {
+                                                touched[idx] = true;
+                                            }
+                                        });
+                                        ui.add_space(4.0);
+                                    };
+
+                                    row(ui, &mut st.touched, "Title", 0, &mut st.title);
+                                    row(ui, &mut st.touched, "Artist", 1, &mut st.artist);
+                                    row(ui, &mut st.touched, "Album", 2, &mut st.album);
+                                    row(ui, &mut st.touched, "Album Artist", 3, &mut st.album_artist);
+                                    ui.horizontal(|ui| {
+                                        let half = ((field_w - 58.0) * 0.5).max(58.0);
+                                        ui.add_sized(Vec2::new(82.0, 24.0), egui::Label::new(RichText::new("Track #").size(12.5).color(t.secondary)));
+                                        if ui.add_sized(Vec2::new(half, 24.0), egui::TextEdit::singleline(&mut st.track).hint_text(if !single && st.mixed[4] && !st.touched[4] { "<keep>" } else { "e.g. 1/12" })).changed() {
+                                            st.touched[4] = true;
+                                        }
+                                        ui.add_sized(Vec2::new(50.0, 24.0), egui::Label::new(RichText::new("Year").size(12.5).color(t.secondary)));
+                                        if ui.add_sized(Vec2::new(half, 24.0), egui::TextEdit::singleline(&mut st.year).hint_text(if !single && st.mixed[6] && !st.touched[6] { "<keep>" } else { "2026" })).changed() {
+                                            st.touched[6] = true;
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        let half = ((field_w - 58.0) * 0.5).max(58.0);
+                                        ui.add_sized(Vec2::new(82.0, 24.0), egui::Label::new(RichText::new("BPM").size(12.5).color(t.secondary)));
+                                        if ui.add_sized(Vec2::new(half, 24.0), egui::TextEdit::singleline(&mut st.bpm).hint_text(if !single && st.mixed[8] && !st.touched[8] { "<keep>" } else { "140" })).changed() {
+                                            st.touched[8] = true;
+                                        }
+                                        ui.add_sized(Vec2::new(50.0, 24.0), egui::Label::new(RichText::new("Key").size(12.5).color(t.secondary)));
+                                        if ui.add_sized(Vec2::new(half, 24.0), egui::TextEdit::singleline(&mut st.key).hint_text(if !single && st.mixed[9] && !st.touched[9] { "<keep>" } else { "Fm" })).changed() {
+                                            st.touched[9] = true;
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                    row(ui, &mut st.touched, "Genre", 7, &mut st.genre);
+                                    row(ui, &mut st.touched, "Disc #", 5, &mut st.disc);
+                                    row(ui, &mut st.touched, "Comment", 10, &mut st.comment);
+                                });
+                            });
+
+                            if let Some(ref err) = st.error {
+                                ui.add_space(6.0);
+                                ui.label(RichText::new(err).color(t.warning).size(12.0));
+                            }
+                        });
+
+                    ui.with_layout(Layout::bottom_up(Align::RIGHT), |ui| {
+                        ui.horizontal(|ui| {
+                            if primary_button(ui, "Save Tags", t, true, glass_on, glass_op).clicked()
+                                || ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter))
+                            {
+                                action = ModalAction::SaveTags {
+                                    paths: st.paths.clone(),
+                                    patch: st.build_patch(),
+                                };
+                                *close_flag = true;
+                            }
+                            ui.add_space(8.0);
+                            if secondary_button(ui, "Cancel", t, glass_on, glass_op).clicked() {
+                                *close_flag = true;
+                            }
+                        });
+                    });
+                },
+            );
+            if close && matches!(action, ModalAction::None) {
+                action = ModalAction::Close;
+            }
+        }
+
+        // =====================================================================
+        // 2. BATCH RENAME MODAL (OpenExplorer-style + Tag-to-Filename templates)
+        // =====================================================================
+        ActiveModal::BulkRename(br) => {
+            let preview = rename::compute_preview(&br.items, &br.spec);
+            let changed_cnt = preview.iter().filter(|p| p.changed).count();
+            let has_conflicts = preview.iter().any(|p| p.conflict.is_some());
+            let title = format!("Batch Rename ({} files)", br.items.len());
+            let badge_txt = format!("{changed_cnt} changed");
+            let badge = Some((badge_txt.as_str(), if has_conflicts { t.warning } else { t.accent }));
+
+            let close = render_glass_modal(
+                ctx,
+                "bulk_rename",
+                &title,
+                badge,
+                740.0,
+                560.0,
+                t,
+                glass_on,
+                glass_op,
+                |ui, close_flag| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_sized(Vec2::new(66.0, 24.0), egui::Label::new(RichText::new("Find").color(t.secondary)));
+                        ui.add_sized(Vec2::new(160.0, 24.0), egui::TextEdit::singleline(&mut br.spec.find).hint_text("e.g. (BEAT) "));
+                        ui.add_sized(Vec2::new(56.0, 24.0), egui::Label::new(RichText::new("Replace").color(t.secondary)));
+                        ui.add_sized(Vec2::new(160.0, 24.0), egui::TextEdit::singleline(&mut br.spec.replace));
+                        ui.checkbox(&mut br.spec.case_sensitive, "Match case");
+                    });
+                    ui.add_space(5.0);
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_sized(Vec2::new(66.0, 24.0), egui::Label::new(RichText::new("Prefix").color(t.secondary)));
+                        ui.add_sized(Vec2::new(120.0, 24.0), egui::TextEdit::singleline(&mut br.spec.prefix));
+                        ui.add_sized(Vec2::new(44.0, 24.0), egui::Label::new(RichText::new("Suffix").color(t.secondary)));
+                        ui.add_sized(Vec2::new(120.0, 24.0), egui::TextEdit::singleline(&mut br.spec.suffix));
+                        egui::ComboBox::from_id_salt("ren_case_cb")
+                            .selected_text(br.spec.case_mode.label())
+                            .show_ui(ui, |ui| {
+                                for m in RenameCaseMode::ALL {
+                                    ui.selectable_value(&mut br.spec.case_mode, *m, m.label());
+                                }
+                            });
+                    });
+                    ui.add_space(5.0);
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_sized(Vec2::new(66.0, 24.0), egui::Label::new(RichText::new("Number").color(t.secondary)));
+                        egui::ComboBox::from_id_salt("ren_num_cb")
+                            .selected_text(br.spec.numbering.label())
+                            .show_ui(ui, |ui| {
+                                for m in NumberingMode::ALL {
+                                    ui.selectable_value(&mut br.spec.numbering, *m, m.label());
+                                }
+                            });
+                        if br.spec.numbering != NumberingMode::Off {
+                            ui.label(RichText::new("Start:").color(t.secondary));
+                            ui.add(egui::DragValue::new(&mut br.spec.number_start).range(0..=9999));
+                            ui.label(RichText::new("Digits:").color(t.secondary));
+                            ui.add(egui::DragValue::new(&mut br.spec.number_digits).range(1..=4));
+                            ui.label(RichText::new("Sep:").color(t.secondary));
+                            ui.add_sized(Vec2::new(46.0, 24.0), egui::TextEdit::singleline(&mut br.spec.number_sep));
+                        }
+                    });
+                    ui.add_space(5.0);
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_sized(Vec2::new(66.0, 24.0), egui::Label::new(RichText::new("From Tags").color(t.secondary)));
+                        ui.add_sized(
+                            Vec2::new(220.0, 24.0),
+                            egui::TextEdit::singleline(&mut br.spec.tag_template)
+                                .hint_text("%artist% - %title%  (optional)"),
+                        );
+                        for (lbl, tpl) in [
+                            ("Artist - Title", "%artist% - %title%"),
+                            ("# - Title", "%track% - %title%"),
+                            ("BPM", "%bpm%bpm - %title%"),
+                        ] {
+                            if ui.small_button(lbl).clicked() {
+                                br.spec.tag_template = tpl.to_string();
+                            }
+                        }
+                        if !br.spec.tag_template.is_empty() && ui.small_button("Clear").clicked() {
+                            br.spec.tag_template.clear();
+                        }
+                    });
+                    ui.add_space(8.0);
+
+                    ui.label(RichText::new("Preview").size(12.5).strong().color(t.secondary));
+                    ui.add_space(4.0);
+                    let list_h = (ui.available_height() - 48.0).max(90.0);
+                    egui::Frame::new()
+                        .fill(t.background.gamma_multiply(0.75))
+                        .corner_radius(CornerRadius::same(8))
+                        .stroke(Stroke::new(1.0, t.border))
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("bulk_ren_preview_scroll")
+                                .max_height(list_h)
+                                .show(ui, |ui| {
+                                    let old_col_w = (ui.available_width() * 0.44).clamp(110.0, 280.0);
+                                    ui.set_min_width(ui.available_width());
+                                    for item in &preview {
+                                        ui.horizontal(|ui| {
+                                            ui.add_sized(
+                                                Vec2::new(old_col_w, 20.0),
+                                                egui::Label::new(
+                                                    RichText::new(&item.old_name)
+                                                        .size(12.0)
+                                                        .color(t.secondary),
+                                                )
+                                                .truncate(),
+                                            );
+                                            ui.label(RichText::new("→").color(t.secondary));
+                                            let col = if item.conflict.is_some() {
+                                                t.warning
+                                            } else if item.changed {
+                                                t.accent
+                                            } else {
+                                                t.text
+                                            };
+                                            let lbl = match &item.conflict {
+                                                Some(c) => format!("{}  [{}]", item.new_name, c),
+                                                None => item.new_name.clone(),
+                                            };
+                                            ui.add(
+                                                egui::Label::new(RichText::new(lbl).size(12.0).color(col))
+                                                    .truncate(),
+                                            );
+                                        });
+                                    }
+                                });
+                        });
+
+                    if let Some(ref e) = br.error {
+                        ui.label(RichText::new(e).color(t.warning).size(12.0));
+                    }
+
+                    ui.with_layout(Layout::bottom_up(Align::RIGHT), |ui| {
+                        ui.horizontal(|ui| {
+                            let can_apply = changed_cnt > 0 && !has_conflicts;
+                            if primary_button(ui, "Apply Rename", t, can_apply, glass_on, glass_op).clicked() && can_apply
+                            {
+                                action = ModalAction::ApplyBulkRename { preview };
+                                *close_flag = true;
+                            }
+                            ui.add_space(8.0);
+                            if secondary_button(ui, "Cancel", t, glass_on, glass_op).clicked() {
+                                *close_flag = true;
+                            }
+                        });
+                    });
+                },
+            );
+            if close && matches!(action, ModalAction::None) {
+                action = ModalAction::Close;
+            }
+        }
+
+        // =====================================================================
+        // 3. PREFERENCES MODAL (Instant 0ms open — async tool status!)
+        // =====================================================================
+        ActiveModal::Settings(st) => {
+            let mut theme_dirty = false;
+            let mut scale_dirty = false;
+            let mut reload_dir = false;
+            let mut audio_dirty = false;
+            let mut cfg_dirty = false;
+            let inst_snap = tool_installer.snapshot();
+
+            let close = render_glass_modal(
+                ctx,
+                "settings_modal",
+                "Preferences",
+                None,
+                700.0,
+                540.0,
+                t,
+                glass_on,
+                glass_op,
+                |ui, close_flag| {
+                    ui.horizontal(|ui| {
+                        ui.set_height(30.0);
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for (tab, lbl) in [
+                            (SettingsTab::Appearance, "Appearance"),
+                            (SettingsTab::Playback, "Playback"),
+                            (SettingsTab::MediaStudio, "Convert"),
+                            (SettingsTab::Integrations, "General"),
+                        ] {
+                            let active = st.tab == tab;
+                            if theme::draw_glass_capsule_button(
+                                ui,
+                                Id::new(("set_tab", lbl)),
+                                None,
+                                lbl,
+                                28.0,
+                                false,
+                                active,
+                                t,
+                                glass_on,
+                                glass_op,
+                            )
+                            .clicked()
+                            {
+                                st.tab = tab;
+                            }
+                        }
+                    });
+                    ui.add_space(12.0);
+
+                    let scroll_h = (ui.available_height() - 44.0).max(160.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("settings_scroll")
+                        .max_height(scroll_h)
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            match st.tab {
+                                SettingsTab::Appearance => {
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(26.0);
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        settings_label(ui, 140.0, "Theme", t);
+                                        for (m, lbl) in [
+                                            (ThemeMode::Auto, "Auto"),
+                                            (ThemeMode::Dark, "Dark"),
+                                            (ThemeMode::Light, "Light"),
+                                        ] {
+                                            if theme::draw_glass_capsule_button(
+                                                ui,
+                                                Id::new(("set_theme", lbl)),
+                                                None,
+                                                lbl,
+                                                25.0,
+                                                cfg.theme_mode == m,
+                                                false,
+                                                t,
+                                                glass_on,
+                                                glass_op,
+                                            )
+                                            .clicked()
+                                            {
+                                                cfg.theme_mode = m;
+                                                theme_dirty = true;
+                                                cfg_dirty = true;
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(26.0);
+                                        settings_label(ui, 140.0, "Liquid Glass", t);
+                                        if theme::draw_pill_toggle(ui, Id::new("set_lg"), &mut cfg.liquid_glass, t.accent, t.foreground).changed() {
+                                            theme_dirty = true;
+                                            cfg_dirty = true;
+                                        }
+                                    });
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(26.0);
+                                        settings_label(ui, 140.0, "Glass Opacity", t);
+                                        if theme::draw_tahoe_slider(ui, &mut cfg.glass_opacity, 0.20..=1.00, 190.0, t.accent, t.foreground).changed() {
+                                            theme_dirty = true;
+                                            cfg_dirty = true;
+                                        }
+                                        ui.label(format!("{:.0}%", cfg.glass_opacity * 100.0));
+                                    });
+                                    ui.add_space(8.0);
+
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(26.0);
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        settings_label(ui, 140.0, "UI Scale", t);
+                                        if theme::draw_glass_capsule_button(
+                                            ui,
+                                            Id::new("set_scale_minus"),
+                                            None,
+                                            "−",
+                                            25.0,
+                                            false,
+                                            false,
+                                            t,
+                                            glass_on,
+                                            glass_op,
+                                        )
+                                        .clicked()
+                                        {
+                                            let next = ((cfg.ui_scale - 0.05) / 0.05).round() * 0.05;
+                                            cfg.ui_scale = next.clamp(0.75, 1.50);
+                                            scale_dirty = true;
+                                            cfg_dirty = true;
+                                        }
+                                        for (pct, val) in [
+                                            ("75%", 0.75f32),
+                                            ("85%", 0.85),
+                                            ("100%", 1.00),
+                                            ("115%", 1.15),
+                                            ("125%", 1.25),
+                                            ("150%", 1.50),
+                                        ] {
+                                            let is_cur = (cfg.ui_scale - val).abs() < 0.015;
+                                            if theme::draw_glass_capsule_button(
+                                                ui,
+                                                Id::new(("set_scale_preset", pct)),
+                                                None,
+                                                pct,
+                                                25.0,
+                                                is_cur,
+                                                false,
+                                                t,
+                                                glass_on,
+                                                glass_op,
+                                            )
+                                            .clicked()
+                                            {
+                                                cfg.ui_scale = val;
+                                                scale_dirty = true;
+                                                cfg_dirty = true;
+                                            }
+                                        }
+                                        if theme::draw_glass_capsule_button(
+                                            ui,
+                                            Id::new("set_scale_plus"),
+                                            None,
+                                            "+",
+                                            25.0,
+                                            false,
+                                            false,
+                                            t,
+                                            glass_on,
+                                            glass_op,
+                                        )
+                                        .clicked()
+                                        {
+                                            let next = ((cfg.ui_scale + 0.05) / 0.05).round() * 0.05;
+                                            cfg.ui_scale = next.clamp(0.75, 1.50);
+                                            scale_dirty = true;
+                                            cfg_dirty = true;
+                                        }
+                                    });
+
+                                    ui.add_space(14.0);
+                                    ui.separator();
+                                    ui.add_space(8.0);
+                                    ui.label(RichText::new("Visualizer").strong().color(t.text));
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(26.0);
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        settings_label(ui, 140.0, "Position", t);
+                                        for &pos in VisualizerPosition::ALL {
+                                            if theme::draw_glass_capsule_button(
+                                                ui,
+                                                Id::new(("set_vis_pos", pos.short_label())),
+                                                None,
+                                                pos.short_label(),
+                                                25.0,
+                                                cfg.visualizer_position == pos,
+                                                false,
+                                                t,
+                                                glass_on,
+                                                glass_op,
+                                            )
+                                            .clicked()
+                                            {
+                                                cfg.visualizer_position = pos;
+                                                cfg_dirty = true;
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(26.0);
+                                        settings_label(ui, 140.0, "Style", t);
+                                        let mut cur_primary = cfg
+                                            .visualizer_stack
+                                            .first()
+                                            .copied()
+                                            .unwrap_or(cfg.visualizer_preset);
+                                        egui::ComboBox::from_id_salt("set_vis_preset")
+                                            .width(210.0)
+                                            .selected_text(cur_primary.label())
+                                            .show_ui(ui, |ui| {
+                                                for &preset in VisualizerPreset::ALL {
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut cur_primary,
+                                                            preset,
+                                                            preset.label(),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        cfg.set_primary_visualizer(cur_primary);
+                                                        cfg_dirty = true;
+                                                    }
+                                                }
+                                            });
+                                    });
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(26.0);
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        settings_label(ui, 140.0, "Color", t);
+                                        let accent_rgb = [t.accent.r(), t.accent.g(), t.accent.b()];
+                                        for &swatch in VisualizerColorPreset::SWATCHES {
+                                            let [r, g, b] = swatch.swatch_rgb(
+                                                t.dark,
+                                                accent_rgb,
+                                                cfg.visualizer_custom_rgb,
+                                            );
+                                            let col = Color32::from_rgb(r, g, b);
+                                            let active = cfg.visualizer_color == swatch;
+                                            let (sr, sresp) = ui.allocate_exact_size(
+                                                Vec2::splat(22.0),
+                                                egui::Sense::click(),
+                                            );
+                                            if active {
+                                                ui.painter().circle_stroke(
+                                                    sr.center(),
+                                                    10.0,
+                                                    Stroke::new(2.0, t.text),
+                                                );
+                                            } else if sresp.hovered() {
+                                                ui.painter().circle_stroke(
+                                                    sr.center(),
+                                                    10.0,
+                                                    Stroke::new(1.5, t.secondary),
+                                                );
+                                            }
+                                            ui.painter().circle_filled(sr.center(), 7.5, col);
+                                            if sresp.clicked() {
+                                                cfg.visualizer_color = swatch;
+                                                cfg_dirty = true;
+                                            }
+                                            sresp.on_hover_text(swatch.label());
+                                        }
+                                        ui.add_space(4.0);
+                                        let custom_active =
+                                            cfg.visualizer_color == VisualizerColorPreset::Custom;
+                                        ui.label(
+                                            RichText::new("Custom")
+                                                .size(12.0)
+                                                .color(if custom_active { t.text } else { t.secondary }),
+                                        );
+                                        if ui
+                                            .color_edit_button_srgb(&mut cfg.visualizer_custom_rgb)
+                                            .changed()
+                                        {
+                                            cfg.visualizer_color = VisualizerColorPreset::Custom;
+                                            cfg_dirty = true;
+                                        }
+                                    });
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(26.0);
+                                        settings_label(ui, 140.0, "Split Stereo (L / R)", t);
+                                        if theme::draw_pill_toggle(
+                                            ui,
+                                            Id::new("set_vis_stereo"),
+                                            &mut cfg.visualizer_stereo_split,
+                                            t.accent,
+                                            t.foreground,
+                                        )
+                                        .changed()
+                                        {
+                                            cfg_dirty = true;
+                                        }
+                                    });
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(26.0);
+                                        settings_label(ui, 140.0, "Loudness & Phase", t);
+                                        if theme::draw_pill_toggle(
+                                            ui,
+                                            Id::new("set_loudness_strip"),
+                                            &mut cfg.loudness_meter_strip,
+                                            t.accent,
+                                            t.foreground,
+                                        )
+                                        .changed()
+                                        {
+                                            cfg_dirty = true;
+                                        }
+                                    });
+                                }
+
+                                SettingsTab::Playback => {
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(26.0);
+                                        settings_label(ui, 165.0, "1-Click Play", t);
+                                        if theme::draw_pill_toggle(ui, Id::new("set_1click"), &mut cfg.single_click_play, t.accent, t.foreground).changed() {
+                                            cfg_dirty = true;
+                                        }
+                                    });
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(26.0);
+                                        settings_label(ui, 165.0, "Auto-Advance", t);
+                                        if theme::draw_pill_toggle(ui, Id::new("set_auto"), &mut cfg.auto_advance, t.accent, t.foreground).changed() {
+                                            audio_dirty = true;
+                                            cfg_dirty = true;
+                                        }
+                                    });
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(26.0);
+                                        settings_label(ui, 165.0, "Loop Track", t);
+                                        if theme::draw_pill_toggle(ui, Id::new("set_loop"), &mut cfg.loop_track, t.accent, t.foreground).changed() {
+                                            audio_dirty = true;
+                                            cfg_dirty = true;
+                                        }
+                                    });
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(26.0);
+                                        settings_label(ui, 165.0, "Hide Video Files", t);
+                                        if theme::draw_pill_toggle(ui, Id::new("set_hidevid"), &mut cfg.hide_video_files, t.accent, t.foreground).changed() {
+                                            reload_dir = true;
+                                            cfg_dirty = true;
+                                        }
+                                    });
+                                    ui.add_space(12.0);
+                                    ui.separator();
+                                    ui.add_space(8.0);
+                                    ui.label(RichText::new("Transport Bar").strong().color(t.text));
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(26.0);
+                                        settings_label(ui, 165.0, "A-B Loop Button", t);
+                                        if theme::draw_pill_toggle(ui, Id::new("set_show_ab"), &mut cfg.show_ab_loop_button, t.accent, t.foreground).changed() {
+                                            cfg_dirty = true;
+                                        }
+                                    });
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(26.0);
+                                        settings_label(ui, 165.0, "Mono Button", t);
+                                        if theme::draw_pill_toggle(ui, Id::new("set_show_mono"), &mut cfg.show_mono_button, t.accent, t.foreground).changed() {
+                                            cfg_dirty = true;
+                                        }
+                                    });
+                                }
+
+                                SettingsTab::MediaStudio => {
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(26.0);
+                                        settings_label(ui, 140.0, "Default Format", t);
+                                        egui::ComboBox::from_id_salt("set_dl_fmt")
+                                            .selected_text(cfg.downloader.default_format.label())
+                                            .show_ui(ui, |ui| {
+                                                for f in DownloadFormat::ALL {
+                                                    if ui.selectable_value(&mut cfg.downloader.default_format, *f, f.label()).changed() {
+                                                        cfg_dirty = true;
+                                                    }
+                                                }
+                                            });
+                                    });
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(26.0);
+                                        settings_label(ui, 140.0, "Playlist Mode", t);
+                                        egui::ComboBox::from_id_salt("set_pl_mode")
+                                            .selected_text(cfg.downloader.default_playlist_mode.label())
+                                            .show_ui(ui, |ui| {
+                                                for pm in PlaylistMode::ALL {
+                                                    if ui.selectable_value(&mut cfg.downloader.default_playlist_mode, *pm, pm.label()).changed() {
+                                                        cfg_dirty = true;
+                                                    }
+                                                }
+                                            });
+                                    });
+                                    ui.add_space(12.0);
+                                    ui.separator();
+                                    ui.add_space(8.0);
+
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(28.0);
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        settings_label(ui, 140.0, "yt-dlp", t);
+                                        if ui.add_sized(Vec2::new(220.0, 24.0), egui::TextEdit::singleline(&mut cfg.downloader.ytdlp_path)).changed() {
+                                            cfg_dirty = true;
+                                        }
+                                        ui.label(RichText::new(if tool_status.ytdlp_ok { "OK" } else { "Missing" }).color(if tool_status.ytdlp_ok { t.success } else { t.warning }));
+                                        if !tool_status.ytdlp_ok && !inst_snap.active && secondary_button(ui, "Install", t, glass_on, glass_op).clicked() {
+                                            action = ModalAction::InstallTool(InstallToolTarget::YtDlp);
+                                        }
+                                    });
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(28.0);
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        settings_label(ui, 140.0, "spotDL", t);
+                                        if ui.add_sized(Vec2::new(220.0, 24.0), egui::TextEdit::singleline(&mut cfg.downloader.spotdl_path)).changed() {
+                                            cfg_dirty = true;
+                                        }
+                                        ui.label(RichText::new(if tool_status.spotdl_ok { "OK" } else { "Missing" }).color(if tool_status.spotdl_ok { t.success } else { t.warning }));
+                                        if !tool_status.spotdl_ok && !inst_snap.active && secondary_button(ui, "Install", t, glass_on, glass_op).clicked() {
+                                            action = ModalAction::InstallTool(InstallToolTarget::SpotDl);
+                                        }
+                                    });
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(28.0);
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        settings_label(ui, 140.0, "FFmpeg", t);
+                                        if ui.add_sized(Vec2::new(220.0, 24.0), egui::TextEdit::singleline(&mut cfg.downloader.ffmpeg_path)).changed() {
+                                            cfg_dirty = true;
+                                        }
+                                        ui.label(RichText::new(if tool_status.ffmpeg_ok { "OK" } else { "Missing" }).color(if tool_status.ffmpeg_ok { t.success } else { t.warning }));
+                                        if !tool_status.ffmpeg_ok && !inst_snap.active && secondary_button(ui, "Install", t, glass_on, glass_op).clicked() {
+                                            action = ModalAction::InstallTool(InstallToolTarget::Ffmpeg);
+                                        }
+                                    });
+                                    ui.add_space(10.0);
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(28.0);
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        if tool_status.any_missing()
+                                            && primary_button(
+                                                ui,
+                                                if inst_snap.active { "Installing…" } else { "Install Missing" },
+                                                t,
+                                                !inst_snap.active,
+                                                glass_on,
+                                                glass_op,
+                                            )
+                                            .clicked()
+                                            && !inst_snap.active
+                                        {
+                                            action = ModalAction::InstallTool(InstallToolTarget::AllMissing);
+                                        }
+                                        let chk_lbl = if tool_probing { "Checking…" } else { "Re-check" };
+                                        if secondary_button(ui, chk_lbl, t, glass_on, glass_op).clicked() && !tool_probing {
+                                            action = ModalAction::RecheckTools;
+                                        }
+                                    });
+                                    if !inst_snap.status_line.is_empty() {
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new(&inst_snap.status_line)
+                                                .size(11.5)
+                                                .color(if inst_snap.active { t.accent } else { t.secondary }),
+                                        );
+                                    }
+
+                                    ui.add_space(10.0);
+                                    if ui.checkbox(&mut cfg.downloader.embed_metadata, "Embed Metadata").changed() {
+                                        cfg_dirty = true;
+                                    }
+                                    if ui.checkbox(&mut cfg.downloader.embed_thumbnail, "Embed Cover Art").changed() {
+                                        cfg_dirty = true;
+                                    }
+                                }
+
+                                SettingsTab::Integrations => {
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(26.0);
+                                        settings_label(ui, 150.0, "Close to Tray", t);
+                                        if theme::draw_pill_toggle(ui, Id::new("set_close_tray"), &mut cfg.close_to_tray, t.accent, t.foreground).changed() {
+                                            cfg_dirty = true;
+                                        }
+                                    });
+                                    ui.add_space(10.0);
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(28.0);
+                                        settings_label(ui, 150.0, "Default Audio Player", t);
+                                        if primary_button(ui, "Set as Default", t, true, glass_on, glass_op).clicked() {
+                                            match tray::register_as_default_audio_player() {
+                                                Ok(msg) => st.default_app_status = Some((msg, false)),
+                                                Err(err) => st.default_app_status = Some((err, true)),
+                                            }
+                                        }
+                                    });
+                                    if let Some((ref msg, is_err)) = st.default_app_status {
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new(msg)
+                                                .size(11.5)
+                                                .color(if is_err { t.warning } else { t.success }),
+                                        );
+                                    }
+
+                                    ui.add_space(14.0);
+                                    ui.separator();
+                                    ui.add_space(8.0);
+                                    ui.label(RichText::new("OpenExplorer").strong().color(t.text));
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(28.0);
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        settings_label(ui, 150.0, "Executable", t);
+                                        let edit_w = (ui.available_width() - 96.0).max(140.0);
+                                        if ui.add_sized(
+                                            Vec2::new(edit_w, 24.0),
+                                            egui::TextEdit::singleline(&mut cfg.open_explorer_path)
+                                                .hint_text("Auto-detect"),
+                                        ).changed() {
+                                            cfg_dirty = true;
+                                        }
+                                        if secondary_button(ui, "Browse…", t, glass_on, glass_op).clicked() {
+                                            if let Some(p) = pick_exe_dialog("Select OpenExplorer Executable") {
+                                                cfg.open_explorer_path = p.display().to_string();
+                                                cfg_dirty = true;
+                                            }
+                                        }
+                                    });
+                                    if let Some(ref p) = st.detected_open_explorer {
+                                        ui.add_space(3.0);
+                                        ui.label(
+                                            RichText::new(format!("Detected: {}", p.display()))
+                                                .size(11.0)
+                                                .color(t.success),
+                                        );
+                                    }
+
+                                    ui.add_space(14.0);
+                                    ui.separator();
+                                    ui.add_space(8.0);
+                                    ui.label(RichText::new("Genius Lookup").strong().color(t.text));
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(28.0);
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        settings_label(ui, 150.0, "API Token", t);
+                                        let edit_w = (ui.available_width() - 126.0).max(140.0);
+                                        if ui.add_sized(
+                                            Vec2::new(edit_w, 24.0),
+                                            egui::TextEdit::singleline(&mut cfg.genius_api_token)
+                                                .password(true)
+                                                .hint_text("Optional"),
+                                        ).changed() {
+                                            cfg_dirty = true;
+                                        }
+                                        if secondary_button(ui, "Get Token ↗", t, glass_on, glass_op).clicked() {
+                                            let _ = open::that("https://genius.com/api-clients");
+                                        }
+                                    });
+                                }
+                            }
+                        });
+
+                    ui.with_layout(Layout::bottom_up(Align::RIGHT), |ui| {
+                        if primary_button(ui, "Done", t, true, glass_on, glass_op).clicked() {
+                            *close_flag = true;
+                        }
+                    });
+                },
+            );
+
+            if cfg_dirty && matches!(action, ModalAction::None) {
+                cfg.save();
+                action = ModalAction::ConfigChanged {
+                    theme_dirty,
+                    scale_dirty,
+                    reload_dir,
+                    audio_dirty,
+                };
+            }
+            if close && matches!(action, ModalAction::None) {
+                action = ModalAction::Close;
+            }
+        }
+    }
+
+    action
+}
+
+fn paint_progress_bar(ui: &mut Ui, progress: f32, t: &TahoeTheme) {
+    let (bar_r, _) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 8.0), egui::Sense::hover());
+    theme::paint_squircle_filled(ui.painter(), bar_r, 4.0, t.foreground.gamma_multiply(0.55));
+    if progress > 0.005 {
+        let fill_w = (bar_r.width() * progress.clamp(0.0, 1.0))
+            .max(8.0)
+            .min(bar_r.width());
+        let fill_r = Rect::from_min_size(bar_r.min, Vec2::new(fill_w, bar_r.height()));
+        theme::paint_squircle_filled(
+            ui.painter(),
+            fill_r,
+            4.0,
+            if progress >= 0.999 { t.success } else { t.accent },
+        );
+    }
+}
+
+fn paint_log_console(ui: &mut Ui, id: &str, max_h: f32, logs: &[String], t: &TahoeTheme) {
+    egui::Frame::new()
+        .fill(t.background.gamma_multiply(0.8))
+        .corner_radius(CornerRadius::same(8))
+        .stroke(Stroke::new(1.0, t.border))
+        .inner_margin(Margin::same(8))
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt(id)
+                .max_height(max_h)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    for line in logs {
+                        ui.label(
+                            RichText::new(line)
+                                .monospace()
+                                .size(11.0)
+                                .color(t.secondary),
+                        );
+                    }
+                });
+        });
+}
