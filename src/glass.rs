@@ -67,6 +67,57 @@ pub fn unpack_lparam_coords(lparam: isize) -> (i32, i32) {
     (x, y)
 }
 
+/// Scores a top-level Win32 window belonging to the current process to reliably select the real
+/// winit/eframe `OpenSound` main window instead of hidden NVIDIA/Intel/AMD OpenGL dummy windows
+/// (e.g. `NVOpenGLPbuffer` / `__wglDummyWindowFodder`). Returns `0` for rejected windows.
+pub fn score_main_window_candidate(
+    cls_name: &str,
+    title: &str,
+    visible: bool,
+    w: i32,
+    h: i32,
+) -> i32 {
+    if w < 200 || h < 200 {
+        return 0;
+    }
+    let cls_lc = cls_name.to_ascii_lowercase();
+    let title_lc = title.to_ascii_lowercase();
+    for bad_cls in [
+        "nvopengl",
+        "opengl",
+        "pbuffer",
+        "dummy",
+        "ime",
+        "tooltips",
+        "winit thread",
+        "w32mtheme",
+        "msctf",
+        "message",
+    ] {
+        if cls_lc.contains(bad_cls) {
+            return 0;
+        }
+    }
+    for bad_title in ["__wgl", "nvogldc", "dummy"] {
+        if title_lc.contains(bad_title) {
+            return 0;
+        }
+    }
+
+    let vis_bonus = if visible { 100 } else { 0 };
+    if cls_name == "Window Class" && title == "OpenSound" {
+        1000 + vis_bonus
+    } else if cls_name == "Window Class" {
+        800 + vis_bonus
+    } else if title == "OpenSound" {
+        600 + vis_bonus
+    } else if visible {
+        200
+    } else {
+        0
+    }
+}
+
 #[cfg(windows)]
 mod win_glass {
     use super::{
@@ -91,15 +142,15 @@ mod win_glass {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CallWindowProcW, DefWindowProcW, EnumWindows, GetClassNameW, GetWindow, GetWindowLongPtrW,
-        GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, SetPropW,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, GWLP_WNDPROC,
-        GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_OWNER, HTCAPTION, HTCLIENT, SPI_GETDESKWALLPAPER,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE,
-        SW_RESTORE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_DISPLAYCHANGE, WM_ERASEBKGND,
-        WM_KEYDOWN, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
-        WM_NCLBUTTONDOWN, WM_NCPAINT, WM_NCRBUTTONDBLCLK, WM_NCRBUTTONDOWN, WM_NCRBUTTONUP,
-        WM_SETTINGCHANGE, WNDPROC, WS_BORDER, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-        WS_DLGFRAME, WS_EX_LAYERED, WS_EX_TRANSPARENT, WS_THICKFRAME,
+        GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        IsZoomed, SetPropW, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
+        GWLP_WNDPROC, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_OWNER, HTCAPTION, HTCLIENT,
+        SPI_GETDESKWALLPAPER, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, SW_MAXIMIZE, SW_RESTORE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_KEYDOWN, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST,
+        WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCPAINT, WM_NCRBUTTONDBLCLK, WM_NCRBUTTONDOWN,
+        WM_NCRBUTTONUP, WM_SETTINGCHANGE, WNDPROC, WS_BORDER, WS_CAPTION, WS_CLIPCHILDREN,
+        WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_LAYERED, WS_EX_TRANSPARENT, WS_THICKFRAME,
     };
 
     static HOOKED_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -385,7 +436,8 @@ mod win_glass {
 
     struct FindCtx {
         pid: u32,
-        found: HWND,
+        best_hwnd: HWND,
+        best_score: i32,
     }
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -398,14 +450,17 @@ mod win_glass {
             if owner.0.is_null() && GetWindowRect(hwnd, &mut rect).is_ok() {
                 let w = rect.right - rect.left;
                 let h = rect.bottom - rect.top;
-                if w >= 200 && h >= 200 {
-                    let mut cls = [0u16; 64];
-                    let len = GetClassNameW(hwnd, &mut cls) as usize;
-                    let cls_name = String::from_utf16_lossy(&cls[..len]);
-                    if !cls_name.contains("IME") && !cls_name.contains("tooltips") {
-                        ctx.found = hwnd;
-                        return BOOL(0);
-                    }
+                let mut cls = [0u16; 96];
+                let cls_len = GetClassNameW(hwnd, &mut cls) as usize;
+                let cls_name = String::from_utf16_lossy(&cls[..cls_len]);
+                let mut title = [0u16; 128];
+                let title_len = GetWindowTextW(hwnd, &mut title) as usize;
+                let title_str = String::from_utf16_lossy(&title[..title_len]);
+                let visible = IsWindowVisible(hwnd).as_bool();
+                let score = super::score_main_window_candidate(&cls_name, &title_str, visible, w, h);
+                if score > ctx.best_score {
+                    ctx.best_score = score;
+                    ctx.best_hwnd = hwnd;
                 }
             }
         }
@@ -416,13 +471,14 @@ mod win_glass {
         unsafe {
             let mut ctx = FindCtx {
                 pid: GetCurrentProcessId(),
-                found: HWND(std::ptr::null_mut()),
+                best_hwnd: HWND(std::ptr::null_mut()),
+                best_score: 0,
             };
             let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut FindCtx as isize));
-            if ctx.found.0.is_null() {
+            if ctx.best_hwnd.0.is_null() || ctx.best_score <= 0 {
                 None
             } else {
-                Some(ctx.found.0 as isize)
+                Some(ctx.best_hwnd.0 as isize)
             }
         }
     }
@@ -1211,5 +1267,34 @@ mod tests {
         assert_eq!(unpack_lparam_coords(make_lparam(-500, 300)), (-500, 300));
         assert_eq!(unpack_lparam_coords(make_lparam(800, -240)), (800, -240));
         assert_eq!(unpack_lparam_coords(make_lparam(-1920, -1080)), (-1920, -1080));
+    }
+
+    #[test]
+    fn score_main_window_candidate_rejects_nvidia_dummy_and_prefers_opensound() {
+        // Real hidden NVIDIA OpenGL driver dummy windows observed on Windows
+        assert_eq!(
+            score_main_window_candidate("NVOpenGLPbuffer", "__wglDummyWindowFodder", false, 1440, 764),
+            0
+        );
+        assert_eq!(
+            score_main_window_candidate("NVOpenGLPbuffer", "NVOGLDC invisible", false, 1440, 764),
+            0
+        );
+        assert_eq!(
+            score_main_window_candidate("Winit Thread Event Target", "", true, 16, 16),
+            0
+        );
+        assert_eq!(
+            score_main_window_candidate("IME", "Default IME", false, 300, 300),
+            0
+        );
+
+        // Real eframe/winit OpenSound window (both before initial reveal and once visible)
+        let hidden_main =
+            score_main_window_candidate("Window Class", "OpenSound", false, 1240, 780);
+        let visible_main =
+            score_main_window_candidate("Window Class", "OpenSound", true, 1240, 780);
+        assert!(hidden_main >= 1000);
+        assert!(visible_main > hidden_main);
     }
 }

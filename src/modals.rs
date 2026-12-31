@@ -13,6 +13,7 @@ use crate::converter::{
     AudioBitrate, ChannelsOption, ConvertFormat, ConvertJobRequest, ConvertOptions,
     ConverterManager, SampleRateOption,
 };
+use crate::discord_rpc::RpcConnectionStatus;
 use crate::downloader::{
     DownloadEngine, DownloadJobRequest, DownloadManager, InstallToolTarget, ToolInstaller,
     ToolStatus,
@@ -1602,6 +1603,7 @@ pub fn render_active_modal(
     tool_status: &ToolStatus,
     tool_probing: bool,
     tool_installer: &ToolInstaller,
+    rpc_status: &RpcConnectionStatus,
     t: &TahoeTheme,
 ) -> ModalAction {
     let mut action = ModalAction::None;
@@ -2699,6 +2701,97 @@ pub fn render_active_modal(
                                                 .color(if is_err { t.warning } else { t.success }),
                                         );
                                     }
+
+                                    ui.add_space(14.0);
+                                    ui.separator();
+                                    ui.add_space(8.0);
+                                    ui.label(RichText::new("Discord Rich Presence").strong().color(t.text));
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(26.0);
+                                        settings_label(ui, 150.0, "Enable RPC", t);
+                                        if theme::draw_pill_toggle(
+                                            ui,
+                                            Id::new("set_discord_rpc"),
+                                            &mut cfg.discord_rpc_enabled,
+                                            t.accent,
+                                            t.foreground,
+                                        )
+                                        .changed()
+                                        {
+                                            cfg_dirty = true;
+                                        }
+                                        ui.add_space(8.0);
+                                        let (dot_col, status_col) = match rpc_status {
+                                            RpcConnectionStatus::Connected { .. } => {
+                                                (t.success, t.success)
+                                            }
+                                            RpcConnectionStatus::Error(_) => (t.warning, t.warning),
+                                            RpcConnectionStatus::MissingClientId => {
+                                                (t.accent, t.secondary)
+                                            }
+                                            _ => (t.secondary.gamma_multiply(0.7), t.secondary),
+                                        };
+                                        let (dr, _) = ui.allocate_exact_size(
+                                            Vec2::splat(8.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().circle_filled(dr.center(), 3.5, dot_col);
+                                        ui.label(
+                                            RichText::new(rpc_status.label())
+                                                .size(11.5)
+                                                .color(status_col),
+                                        );
+                                    });
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(28.0);
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        settings_label(ui, 150.0, "Application ID", t);
+                                        let edit_w = (ui.available_width() - 102.0).max(140.0);
+                                        if ui
+                                            .add_sized(
+                                                Vec2::new(edit_w, 24.0),
+                                                egui::TextEdit::singleline(
+                                                    &mut cfg.discord_client_id,
+                                                )
+                                                .hint_text("Discord App ID"),
+                                            )
+                                            .changed()
+                                        {
+                                            cfg_dirty = true;
+                                        }
+                                        if secondary_button(ui, "Portal ↗", t, glass_on, glass_op)
+                                            .clicked()
+                                        {
+                                            let _ = open::that(
+                                                "https://discord.com/developers/applications",
+                                            );
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(150.0);
+                                        if ui
+                                            .checkbox(
+                                                &mut cfg.discord_show_when_paused,
+                                                "Show when paused",
+                                            )
+                                            .changed()
+                                        {
+                                            cfg_dirty = true;
+                                        }
+                                        ui.add_space(10.0);
+                                        if ui
+                                            .checkbox(
+                                                &mut cfg.discord_fetch_cover_art,
+                                                "Online cover art",
+                                            )
+                                            .changed()
+                                        {
+                                            cfg_dirty = true;
+                                        }
+                                    });
 
                                     ui.add_space(14.0);
                                     ui.separator();

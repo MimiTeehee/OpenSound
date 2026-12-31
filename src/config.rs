@@ -342,6 +342,10 @@ pub struct AppConfig {
     pub pinned_folders: Vec<PathBuf>,
     pub open_explorer_path: String,
     pub genius_api_token: String,
+    pub discord_rpc_enabled: bool,
+    pub discord_client_id: String,
+    pub discord_show_when_paused: bool,
+    pub discord_fetch_cover_art: bool,
     pub downloader: DownloaderConfig,
 }
 
@@ -398,6 +402,10 @@ impl Default for AppConfig {
             pinned_folders: pinned,
             open_explorer_path: String::new(),
             genius_api_token: String::new(),
+            discord_rpc_enabled: true,
+            discord_client_id: String::new(),
+            discord_show_when_paused: true,
+            discord_fetch_cover_art: true,
             downloader: DownloaderConfig::default(),
         }
     }
@@ -537,6 +545,10 @@ mod tests {
         assert!((cfg.content_zoom - 1.0).abs() < 1e-6);
         assert!(cfg.loudness_meter_strip);
         assert!(!cfg.close_to_tray);
+        assert!(cfg.discord_rpc_enabled);
+        assert!(cfg.discord_show_when_paused);
+        assert!(cfg.discord_fetch_cover_art);
+        assert!(cfg.discord_client_id.is_empty());
     }
 
     #[test]

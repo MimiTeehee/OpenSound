@@ -5,6 +5,7 @@ mod app;
 mod audio;
 mod config;
 mod converter;
+mod discord_rpc;
 mod dnd;
 mod downloader;
 mod glass;

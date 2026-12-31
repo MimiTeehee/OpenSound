@@ -1,0 +1,1021 @@
+//! Native Windows Discord Rich Presence over local Named Pipes (`\\.\pipe\discord-ipc-0..9`).
+//!
+//! Zero extra crate dependencies: talks directly to Discord / Vesktop / Vencord / Canary / PTB
+//! from a lightweight background thread with non-blocking `PeekNamedPipe` reads, automatic
+//! reconnect, live `Listening` (`type: 2`) progress bars, clean pause/stop handling, and
+//! cached async online album art URL resolution via `metadata_lookup`.
+
+use crate::metadata_lookup;
+use crate::tags::TrackTags;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const OP_HANDSHAKE: u32 = 0;
+pub const OP_FRAME: u32 = 1;
+pub const OP_CLOSE: u32 = 2;
+pub const OP_PING: u32 = 3;
+pub const OP_PONG: u32 = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RpcConfig {
+    pub enabled: bool,
+    pub client_id: String,
+    pub show_when_paused: bool,
+    pub fetch_cover_art: bool,
+}
+
+impl Default for RpcConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            client_id: String::new(),
+            show_when_paused: true,
+            fetch_cover_art: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RpcTrackState {
+    pub path: Option<PathBuf>,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub playing: bool,
+    pub position_secs: f64,
+    pub duration_secs: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RpcConnectionStatus {
+    Disabled,
+    MissingClientId,
+    WaitingForDiscord,
+    Connected { username: Option<String> },
+    Error(String),
+}
+
+impl RpcConnectionStatus {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Disabled => "Disabled".to_string(),
+            Self::MissingClientId => {
+                "Enter a Discord Application ID to connect".to_string()
+            }
+            Self::WaitingForDiscord => "Waiting for Discord…".to_string(),
+            Self::Connected { username: Some(u) } if !u.is_empty() => {
+                format!("Connected ({u})")
+            }
+            Self::Connected { .. } => "Connected to Discord".to_string(),
+            Self::Error(msg) => format!("Discord error: {msg}"),
+        }
+    }
+}
+
+/// Validates a Discord Application Snowflake ID (17–22 ASCII digits).
+pub fn is_valid_discord_client_id(id: &str) -> bool {
+    let t = id.trim();
+    (17..=22).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Encodes a Discord IPC binary frame: `[u32 LE opcode][u32 LE payload_len][utf-8 json]`.
+pub fn encode_ipc_frame(opcode: u32, payload: &str) -> Vec<u8> {
+    let bytes = payload.as_bytes();
+    let mut out = Vec::with_capacity(8 + bytes.len());
+    out.extend_from_slice(&opcode.to_le_bytes());
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
+    out
+}
+
+/// Decodes the 8-byte Discord IPC frame header into `(opcode, payload_len)`.
+pub fn decode_ipc_header(hdr: &[u8; 8]) -> (u32, u32) {
+    let op = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    (op, len)
+}
+
+/// Enforces Discord Rich Presence's strict `2..=128` character length constraint on text fields.
+pub fn clamp_discord_text(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let char_count = trimmed.chars().count();
+    if char_count < 2 {
+        return Some(format!("{trimmed} "));
+    }
+    if char_count <= 128 {
+        return Some(trimmed.to_string());
+    }
+    let mut out = String::with_capacity(128);
+    for ch in trimmed.chars().take(125) {
+        out.push(ch);
+    }
+    out.push_str("...");
+    Some(out)
+}
+
+pub fn build_handshake_payload(client_id: &str) -> String {
+    serde_json::json!({
+        "v": 1,
+        "client_id": client_id.trim(),
+    })
+    .to_string()
+}
+
+pub fn build_clear_activity_payload(pid: u32, nonce: u64) -> String {
+    serde_json::json!({
+        "cmd": "SET_ACTIVITY",
+        "args": {
+            "pid": pid,
+            "activity": serde_json::Value::Null,
+        },
+        "nonce": format!("os-{nonce}"),
+    })
+    .to_string()
+}
+
+/// Builds a Discord `SET_ACTIVITY` JSON payload (`type: 2` Listening + Unix-second timestamps
+/// while playing, omitted while paused). Returns `None` when presence should be cleared.
+pub fn build_set_activity_payload(
+    pid: u32,
+    nonce: u64,
+    now_unix_secs: i64,
+    track: &RpcTrackState,
+    cover_url: Option<&str>,
+    show_when_paused: bool,
+) -> Option<String> {
+    let path = track.path.as_ref()?;
+    if !track.playing && !show_when_paused {
+        return None;
+    }
+
+    let raw_title = if !track.title.trim().is_empty() {
+        track.title.trim().to_string()
+    } else {
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Unknown Track")
+            .trim()
+            .to_string()
+    };
+    let details = clamp_discord_text(&raw_title)?;
+
+    let artist = track.artist.trim();
+    let album = track.album.trim();
+    let raw_state = if track.playing {
+        match (artist.is_empty(), album.is_empty()) {
+            (false, false) => format!("{artist} — {album}"),
+            (false, true) => artist.to_string(),
+            (true, false) => album.to_string(),
+            (true, true) => "OpenSound".to_string(),
+        }
+    } else if !artist.is_empty() {
+        format!("Paused · {artist}")
+    } else {
+        "Paused".to_string()
+    };
+    let state = clamp_discord_text(&raw_state);
+
+    let mut activity = serde_json::Map::new();
+    // type: 2 = Listening, status_display_type: 2 = show track title ("Listening to <details>")
+    activity.insert("type".to_string(), serde_json::json!(2));
+    activity.insert("status_display_type".to_string(), serde_json::json!(2));
+    activity.insert("details".to_string(), serde_json::json!(details));
+    if let Some(st) = state {
+        activity.insert("state".to_string(), serde_json::json!(st));
+    }
+
+    // Discord local IPC `SET_ACTIVITY` expects Unix epoch SECONDS (not ms!).
+    // Omit timestamps while paused so the progress bar freezes instead of drifting forever.
+    if track.playing && track.duration_secs > 1.0 && track.duration_secs.is_finite() {
+        let pos = track.position_secs.clamp(0.0, track.duration_secs);
+        let start = now_unix_secs.saturating_sub(pos.round() as i64);
+        let dur_secs = (track.duration_secs.round() as i64).max(1);
+        let end = start.saturating_add(dur_secs);
+        activity.insert(
+            "timestamps".to_string(),
+            serde_json::json!({
+                "start": start,
+                "end": end,
+            }),
+        );
+    }
+
+    if let Some(url) = cover_url
+        .map(str::trim)
+        .filter(|u| u.starts_with("https://") && u.len() <= 256)
+    {
+        let mut assets = serde_json::Map::new();
+        assets.insert("large_image".to_string(), serde_json::json!(url));
+        let hover_text = if !album.is_empty() {
+            clamp_discord_text(album)
+        } else {
+            clamp_discord_text(&raw_title)
+        };
+        if let Some(lt) = hover_text {
+            assets.insert("large_text".to_string(), serde_json::json!(lt));
+        }
+        activity.insert("assets".to_string(), serde_json::Value::Object(assets));
+    }
+
+    Some(
+        serde_json::json!({
+            "cmd": "SET_ACTIVITY",
+            "args": {
+                "pid": pid,
+                "activity": serde_json::Value::Object(activity),
+            },
+            "nonce": format!("os-{nonce}"),
+        })
+        .to_string(),
+    )
+}
+
+fn cover_cache_key(track: &RpcTrackState) -> Option<String> {
+    let path = track.path.as_ref()?;
+    let artist = track.artist.trim().to_ascii_lowercase();
+    let title = if !track.title.trim().is_empty() {
+        track.title.trim().to_ascii_lowercase()
+    } else {
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
+    };
+    if title.is_empty() {
+        return None;
+    }
+    Some(format!("{artist}|{title}"))
+}
+
+fn title_words_match(query_title: &str, match_title: &str) -> bool {
+    let m_lc = match_title.to_ascii_lowercase();
+    let words: Vec<String> = query_title
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 3)
+        .map(str::to_string)
+        .collect();
+    if words.is_empty() {
+        return false;
+    }
+    words.iter().any(|w| m_lc.contains(w.as_str()))
+}
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+// ── Native Windows Named Pipe Transport (`\\.\pipe\discord-ipc-0..9`) ────────
+
+#[cfg(windows)]
+mod win_pipe {
+    use super::{decode_ipc_header, encode_ipc_frame, OP_CLOSE, OP_PING, OP_PONG};
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ,
+        FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING,
+    };
+    use windows::Win32::System::Pipes::PeekNamedPipe;
+
+    pub struct DiscordPipe {
+        handle: HANDLE,
+    }
+
+    impl DiscordPipe {
+        pub fn connect() -> Option<Self> {
+            for idx in 0..10 {
+                let path = format!(r"\\.\pipe\discord-ipc-{idx}");
+                let wide: Vec<u16> = OsStr::new(&path)
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let res = unsafe {
+                    CreateFileW(
+                        PCWSTR(wide.as_ptr()),
+                        FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+                        FILE_SHARE_NONE,
+                        None,
+                        OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL,
+                        None,
+                    )
+                };
+                if let Ok(handle) = res {
+                    if handle != INVALID_HANDLE_VALUE && !handle.0.is_null() {
+                        return Some(Self { handle });
+                    }
+                }
+            }
+            None
+        }
+
+        pub fn write_frame(&self, opcode: u32, payload: &str) -> Result<(), String> {
+            let frame = encode_ipc_frame(opcode, payload);
+            let mut offset = 0usize;
+            while offset < frame.len() {
+                let mut written = 0u32;
+                let ok = unsafe {
+                    WriteFile(
+                        self.handle,
+                        Some(&frame[offset..]),
+                        Some(&mut written),
+                        None,
+                    )
+                };
+                if ok.is_err() || written == 0 {
+                    return Err("Discord IPC pipe write failed".to_string());
+                }
+                offset += written as usize;
+            }
+            Ok(())
+        }
+
+        fn read_exact(&self, buf: &mut [u8]) -> Result<(), String> {
+            let mut offset = 0usize;
+            while offset < buf.len() {
+                let mut read = 0u32;
+                let ok = unsafe {
+                    ReadFile(
+                        self.handle,
+                        Some(&mut buf[offset..]),
+                        Some(&mut read),
+                        None,
+                    )
+                };
+                if ok.is_err() || read == 0 {
+                    return Err("Discord IPC pipe read failed".to_string());
+                }
+                offset += read as usize;
+            }
+            Ok(())
+        }
+
+        /// Non-blocking single-frame read via `PeekNamedPipe`.
+        /// Returns `Ok(None)` when no complete header is queued yet.
+        pub fn try_read_frame(&self) -> Result<Option<(u32, String)>, String> {
+            let mut avail = 0u32;
+            let peek_ok = unsafe {
+                PeekNamedPipe(self.handle, None, 0, None, Some(&mut avail), None)
+            };
+            if peek_ok.is_err() {
+                return Err("Discord IPC pipe closed".to_string());
+            }
+            if avail < 8 {
+                return Ok(None);
+            }
+            let mut hdr = [0u8; 8];
+            self.read_exact(&mut hdr)?;
+            let (op, len) = decode_ipc_header(&hdr);
+            if len > 2 * 1024 * 1024 {
+                return Err("Discord IPC oversized frame".to_string());
+            }
+            let mut body = vec![0u8; len as usize];
+            if len > 0 {
+                self.read_exact(&mut body)?;
+            }
+            let text = String::from_utf8_lossy(&body).into_owned();
+            Ok(Some((op, text)))
+        }
+
+        pub fn read_frame_timeout(&self, timeout: Duration) -> Result<Option<(u32, String)>, String> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                match self.try_read_frame()? {
+                    Some(frame) => return Ok(Some(frame)),
+                    None => {
+                        if Instant::now() >= deadline {
+                            return Ok(None);
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            }
+        }
+
+        /// Drains pending Discord responses & answers `OP_PING` with `OP_PONG` so the Windows
+        /// named pipe buffer never saturates. Returns `Err` if Discord sent `OP_CLOSE` or hung up.
+        pub fn drain_incoming(&self) -> Result<(), String> {
+            for _ in 0..16 {
+                match self.try_read_frame()? {
+                    None => return Ok(()),
+                    Some((OP_PING, body)) => {
+                        self.write_frame(OP_PONG, &body)?;
+                    }
+                    Some((OP_CLOSE, body)) => {
+                        let msg = extract_discord_error(&body)
+                            .unwrap_or_else(|| "Connection closed by Discord".to_string());
+                        return Err(msg);
+                    }
+                    Some(_) => {}
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for DiscordPipe {
+        fn drop(&mut self) {
+            let _ = self.write_frame(OP_CLOSE, "{}");
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+
+    pub fn extract_discord_error(json_str: &str) -> Option<String> {
+        let v: serde_json::Value = serde_json::from_str(json_str).ok()?;
+        v.get("message")
+            .and_then(|m| m.as_str())
+            .or_else(|| {
+                v.get("data")
+                    .and_then(|d| d.get("message"))
+                    .and_then(|m| m.as_str())
+            })
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn extract_ready_username(json_str: &str) -> Option<String> {
+        let v: serde_json::Value = serde_json::from_str(json_str).ok()?;
+        if v.get("evt").and_then(|e| e.as_str()) != Some("READY") {
+            return None;
+        }
+        v.get("data")
+            .and_then(|d| d.get("user"))
+            .and_then(|u| u.get("username"))
+            .and_then(|n| n.as_str())
+            .map(str::to_string)
+    }
+}
+
+#[cfg(not(windows))]
+mod win_pipe {
+    use std::time::Duration;
+    pub struct DiscordPipe;
+    impl DiscordPipe {
+        pub fn connect() -> Option<Self> {
+            None
+        }
+        pub fn write_frame(&self, _opcode: u32, _payload: &str) -> Result<(), String> {
+            Err("Windows-only".to_string())
+        }
+        pub fn read_frame_timeout(&self, _timeout: Duration) -> Result<Option<(u32, String)>, String> {
+            Ok(None)
+        }
+        pub fn drain_incoming(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    pub fn extract_discord_error(_json_str: &str) -> Option<String> {
+        None
+    }
+    pub fn extract_ready_username(_json_str: &str) -> Option<String> {
+        None
+    }
+}
+
+// ── Background Controller Shared With OpenSoundApp ───────────────────────────
+
+struct SharedState {
+    cfg: RpcConfig,
+    track: RpcTrackState,
+    track_updated_at: Instant,
+    generation: u64,
+    shutdown: bool,
+    status: RpcConnectionStatus,
+    cover_cache: HashMap<String, Option<String>>,
+    cover_in_flight: Option<String>,
+}
+
+pub struct DiscordRpcController {
+    shared: Arc<(Mutex<SharedState>, Condvar)>,
+}
+
+impl DiscordRpcController {
+    pub fn new(initial_cfg: RpcConfig) -> Self {
+        let initial_status = if !initial_cfg.enabled {
+            RpcConnectionStatus::Disabled
+        } else if initial_cfg.client_id.trim().is_empty() {
+            RpcConnectionStatus::MissingClientId
+        } else {
+            RpcConnectionStatus::WaitingForDiscord
+        };
+
+        let shared = Arc::new((
+            Mutex::new(SharedState {
+                cfg: initial_cfg,
+                track: RpcTrackState::default(),
+                track_updated_at: Instant::now(),
+                generation: 1,
+                shutdown: false,
+                status: initial_status,
+                cover_cache: HashMap::new(),
+                cover_in_flight: None,
+            }),
+            Condvar::new(),
+        ));
+
+        let worker_shared = Arc::clone(&shared);
+        let _ = thread::Builder::new()
+            .name("opensound-discord-rpc".to_string())
+            .spawn(move || rpc_worker_loop(worker_shared));
+
+        Self { shared }
+    }
+
+    pub fn update_config(&self, cfg: RpcConfig) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut st) = lock.lock() {
+            if st.cfg != cfg {
+                st.cfg = cfg;
+                st.generation = st.generation.wrapping_add(1);
+                cvar.notify_all();
+            }
+        }
+    }
+
+    /// Pushes current track playback state. Only wakes the background worker when metadata,
+    /// playing/paused state, track path, or seek position (`> 1.5s` drift) actually changed.
+    pub fn update_track(&self, track: RpcTrackState) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut st) = lock.lock() {
+            let same_path = match (&st.track.path, &track.path) {
+                (Some(a), Some(b)) => a
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&b.to_string_lossy()),
+                (None, None) => true,
+                _ => false,
+            };
+            let elapsed = st.track_updated_at.elapsed().as_secs_f64();
+            let expected_pos = if st.track.playing {
+                st.track.position_secs + elapsed
+            } else {
+                st.track.position_secs
+            };
+            let seek_jumped =
+                track.playing && (track.position_secs - expected_pos).abs() > 1.75;
+            let dur_changed = (st.track.duration_secs - track.duration_secs).abs() > 1.0;
+
+            let changed = !same_path
+                || st.track.playing != track.playing
+                || st.track.title != track.title
+                || st.track.artist != track.artist
+                || st.track.album != track.album
+                || dur_changed
+                || seek_jumped;
+
+            if changed {
+                st.track = track;
+                st.track_updated_at = Instant::now();
+                st.generation = st.generation.wrapping_add(1);
+                cvar.notify_all();
+            }
+        }
+    }
+
+    pub fn status(&self) -> RpcConnectionStatus {
+        let (lock, _) = &*self.shared;
+        lock.lock()
+            .map(|st| st.status.clone())
+            .unwrap_or(RpcConnectionStatus::Disabled)
+    }
+
+    pub fn shutdown(&self) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut st) = lock.lock() {
+            st.shutdown = true;
+            st.generation = st.generation.wrapping_add(1);
+            cvar.notify_all();
+        }
+    }
+}
+
+impl Drop for DiscordRpcController {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn spawn_cover_lookup_if_needed(
+    shared: &Arc<(Mutex<SharedState>, Condvar)>,
+    track: &RpcTrackState,
+) {
+    let Some(key) = cover_cache_key(track) else {
+        return;
+    };
+    let Some(path) = track.path.clone() else {
+        return;
+    };
+
+    let (lock, _) = &**shared;
+    {
+        let Ok(mut st) = lock.lock() else {
+            return;
+        };
+        if !st.cfg.fetch_cover_art {
+            return;
+        }
+        if st.cover_cache.contains_key(&key) || st.cover_in_flight.as_deref() == Some(&key) {
+            return;
+        }
+        st.cover_in_flight = Some(key.clone());
+    }
+
+    let tags = TrackTags {
+        title: track.title.clone(),
+        artist: track.artist.clone(),
+        album: track.album.clone(),
+        ..Default::default()
+    };
+    let query = metadata_lookup::default_query_for_track(&path, &tags);
+    let title_for_check = if !track.title.trim().is_empty() {
+        track.title.clone()
+    } else {
+        query.clone()
+    };
+    let shared_bg = Arc::clone(shared);
+
+    let _ = thread::Builder::new()
+        .name("opensound-rpc-cover".to_string())
+        .spawn(move || {
+            let pick_cover = |matches: Vec<metadata_lookup::OnlineTrackMatch>| -> Option<String> {
+                matches.into_iter().find_map(|m| {
+                    if title_words_match(&title_for_check, &m.title) {
+                        m.cover_url.or(m.thumb_url)
+                    } else {
+                        None
+                    }
+                })
+            };
+            let cover_url = if query.trim().len() >= 2 {
+                // Lightweight JSON-only iTunes lookup (no thumbnail downloads needed for Discord URL!)
+                let itunes = metadata_lookup::winhttp_get_bytes(
+                    &metadata_lookup::build_itunes_search_url(&query),
+                    None,
+                )
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+                .map(|s| metadata_lookup::parse_itunes_response(&s))
+                .and_then(pick_cover);
+
+                itunes.or_else(|| {
+                    metadata_lookup::winhttp_get_bytes(
+                        &metadata_lookup::build_deezer_search_url(&query),
+                        None,
+                    )
+                    .ok()
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .map(|s| metadata_lookup::parse_deezer_response(&s))
+                    .and_then(pick_cover)
+                })
+            } else {
+                None
+            };
+
+            let (lock, cvar) = &*shared_bg;
+            if let Ok(mut st) = lock.lock() {
+                if st.cover_cache.len() >= 512 {
+                    st.cover_cache.clear();
+                }
+                let found = cover_url.is_some();
+                st.cover_cache.insert(key.clone(), cover_url);
+                if st.cover_in_flight.as_deref() == Some(key.as_str()) {
+                    st.cover_in_flight = None;
+                }
+                if found {
+                    st.generation = st.generation.wrapping_add(1);
+                    cvar.notify_all();
+                }
+            }
+        });
+}
+
+fn rpc_worker_loop(shared: Arc<(Mutex<SharedState>, Condvar)>) {
+    let pid = std::process::id();
+    let mut pipe: Option<win_pipe::DiscordPipe> = None;
+    let mut connected_client_id = String::new();
+    let mut last_sent_gen = 0u64;
+    let mut last_sent_payload: Option<String> = None;
+    let mut last_send_at = Instant::now() - Duration::from_secs(10);
+    let mut last_connect_try = Instant::now() - Duration::from_secs(10);
+    let mut nonce = 1u64;
+
+    loop {
+        let (cfg, track, track_age, generation, shutdown, cached_cover) = {
+            let (lock, cvar) = &*shared;
+            let mut st = match lock.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            if !st.shutdown && st.generation == last_sent_gen {
+                let wait_dur = if pipe.is_some() {
+                    Duration::from_millis(1200)
+                } else {
+                    Duration::from_millis(3000)
+                };
+                let (guard, _) = match cvar.wait_timeout(st, wait_dur) {
+                    Ok(v) => v,
+                    Err(_) => return,
+                };
+                st = guard;
+            }
+            let cover = cover_cache_key(&st.track)
+                .and_then(|k| st.cover_cache.get(&k).cloned().flatten());
+            (
+                st.cfg.clone(),
+                st.track.clone(),
+                st.track_updated_at.elapsed().as_secs_f64(),
+                st.generation,
+                st.shutdown,
+                cover,
+            )
+        };
+
+        // 1. Clean shutdown: clear activity & close pipe immediately
+        if shutdown {
+            if let Some(ref p) = pipe {
+                nonce = nonce.wrapping_add(1);
+                let _ = p.write_frame(OP_FRAME, &build_clear_activity_payload(pid, nonce));
+            }
+            drop(pipe);
+            return;
+        }
+
+        // 2. Disabled or missing/invalid Application ID
+        let trimmed_id = cfg.client_id.trim();
+        if !cfg.enabled {
+            if let Some(ref p) = pipe {
+                nonce = nonce.wrapping_add(1);
+                let _ = p.write_frame(OP_FRAME, &build_clear_activity_payload(pid, nonce));
+            }
+            pipe = None;
+            connected_client_id.clear();
+            last_sent_payload = None;
+            last_sent_gen = generation;
+            set_status(&shared, RpcConnectionStatus::Disabled);
+            continue;
+        }
+        if trimmed_id.is_empty() {
+            pipe = None;
+            connected_client_id.clear();
+            last_sent_payload = None;
+            last_sent_gen = generation;
+            set_status(&shared, RpcConnectionStatus::MissingClientId);
+            continue;
+        }
+        if !is_valid_discord_client_id(trimmed_id) {
+            pipe = None;
+            connected_client_id.clear();
+            last_sent_payload = None;
+            last_sent_gen = generation;
+            set_status(
+                &shared,
+                RpcConnectionStatus::Error("Application ID must be 17–22 digits".to_string()),
+            );
+            continue;
+        }
+
+        // 3. Reconnect if client_id changed
+        if pipe.is_some() && connected_client_id != trimmed_id {
+            if let Some(ref p) = pipe {
+                nonce = nonce.wrapping_add(1);
+                let _ = p.write_frame(OP_FRAME, &build_clear_activity_payload(pid, nonce));
+            }
+            pipe = None;
+            connected_client_id.clear();
+            last_sent_payload = None;
+        }
+
+        // 4. Drain incoming frames / detect Discord restart
+        if let Some(ref p) = pipe {
+            if let Err(err) = p.drain_incoming() {
+                pipe = None;
+                connected_client_id.clear();
+                last_sent_payload = None;
+                set_status(&shared, RpcConnectionStatus::Error(err));
+            }
+        }
+
+        // 5. Connect & Handshake when disconnected (throttled to every ~4s unless config changed)
+        if pipe.is_none() {
+            let allow_try = last_connect_try.elapsed() >= Duration::from_secs(4)
+                || generation != last_sent_gen;
+            if !allow_try {
+                continue;
+            }
+            last_connect_try = Instant::now();
+            match win_pipe::DiscordPipe::connect() {
+                None => {
+                    last_sent_gen = generation;
+                    set_status(&shared, RpcConnectionStatus::WaitingForDiscord);
+                    continue;
+                }
+                Some(new_pipe) => {
+                    let hs = build_handshake_payload(trimmed_id);
+                    if let Err(e) = new_pipe.write_frame(OP_HANDSHAKE, &hs) {
+                        set_status(&shared, RpcConnectionStatus::Error(e));
+                        continue;
+                    }
+                    match new_pipe.read_frame_timeout(Duration::from_secs(2)) {
+                        Ok(Some((OP_FRAME, body))) => {
+                            let username = win_pipe::extract_ready_username(&body);
+                            connected_client_id = trimmed_id.to_string();
+                            pipe = Some(new_pipe);
+                            last_sent_payload = None;
+                            set_status(&shared, RpcConnectionStatus::Connected { username });
+                        }
+                        Ok(Some((OP_CLOSE, body))) => {
+                            let msg = win_pipe::extract_discord_error(&body)
+                                .unwrap_or_else(|| "Rejected by Discord (check App ID)".to_string());
+                            last_sent_gen = generation;
+                            set_status(&shared, RpcConnectionStatus::Error(msg));
+                            continue;
+                        }
+                        Ok(Some(_)) | Ok(None) => {
+                            connected_client_id = trimmed_id.to_string();
+                            pipe = Some(new_pipe);
+                            last_sent_payload = None;
+                            set_status(&shared, RpcConnectionStatus::Connected { username: None });
+                        }
+                        Err(e) => {
+                            last_sent_gen = generation;
+                            set_status(&shared, RpcConnectionStatus::Error(e));
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6. Kick off async cover art lookup if enabled & not cached yet
+        if cfg.fetch_cover_art && track.path.is_some() && cached_cover.is_none() {
+            spawn_cover_lookup_if_needed(&shared, &track);
+        }
+
+        // 7. Send SET_ACTIVITY (or Clear) when state changed (with gentle rate-limit spacing)
+        if generation != last_sent_gen || last_sent_payload.is_none() {
+            let min_gap = Duration::from_millis(650);
+            if last_send_at.elapsed() < min_gap {
+                thread::sleep(min_gap - last_send_at.elapsed());
+            }
+
+            let mut adjusted = track.clone();
+            if adjusted.playing {
+                adjusted.position_secs =
+                    (adjusted.position_secs + track_age).clamp(0.0, adjusted.duration_secs.max(0.0));
+            }
+
+            nonce = nonce.wrapping_add(1);
+            let now_s = now_unix_secs();
+            let maybe_payload = build_set_activity_payload(
+                pid,
+                nonce,
+                now_s,
+                &adjusted,
+                if cfg.fetch_cover_art {
+                    cached_cover.as_deref()
+                } else {
+                    None
+                },
+                cfg.show_when_paused,
+            );
+            let wire_payload = maybe_payload
+                .unwrap_or_else(|| build_clear_activity_payload(pid, nonce));
+
+            if let Some(ref p) = pipe {
+                if let Err(e) = p.write_frame(OP_FRAME, &wire_payload) {
+                    pipe = None;
+                    connected_client_id.clear();
+                    last_sent_payload = None;
+                    set_status(&shared, RpcConnectionStatus::Error(e));
+                    continue;
+                }
+                let _ = p.drain_incoming();
+                last_sent_payload = Some(wire_payload);
+                last_sent_gen = generation;
+                last_send_at = Instant::now();
+            }
+        }
+    }
+}
+
+fn set_status(shared: &Arc<(Mutex<SharedState>, Condvar)>, status: RpcConnectionStatus) {
+    let (lock, _) = &**shared;
+    if let Ok(mut st) = lock.lock() {
+        st.status = status;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipc_frame_encode_and_decode_round_trip() {
+        let json = r#"{"v":1,"client_id":"123456789012345678"}"#;
+        let frame = encode_ipc_frame(OP_HANDSHAKE, json);
+        assert_eq!(frame.len(), 8 + json.len());
+        let hdr: [u8; 8] = frame[..8].try_into().unwrap();
+        let (op, len) = decode_ipc_header(&hdr);
+        assert_eq!(op, OP_HANDSHAKE);
+        assert_eq!(len as usize, json.len());
+        assert_eq!(&frame[8..], json.as_bytes());
+    }
+
+    #[test]
+    fn client_id_validation_accepts_snowflakes_and_rejects_junk() {
+        assert!(is_valid_discord_client_id("123456789012345678"));
+        assert!(is_valid_discord_client_id(" 1390123456789012345 "));
+        assert!(!is_valid_discord_client_id(""));
+        assert!(!is_valid_discord_client_id("12345"));
+        assert!(!is_valid_discord_client_id("12345678901234567a"));
+    }
+
+    #[test]
+    fn set_activity_playing_uses_listening_type_unix_seconds_and_https_cover() {
+        let track = RpcTrackState {
+            path: Some(PathBuf::from("C:\\Music\\track.flac")),
+            title: "Midnight Groove".to_string(),
+            artist: "Nyan".to_string(),
+            album: "Night Tape".to_string(),
+            playing: true,
+            position_secs: 45.2,
+            duration_secs: 200.0,
+        };
+        let now_s = 1_750_000_100i64;
+        let json_str = build_set_activity_payload(
+            4242,
+            7,
+            now_s,
+            &track,
+            Some("https://is1-ssl.mzstatic.com/image/thumb/cover/1000x1000bb.jpg"),
+            true,
+        )
+        .expect("playing track should produce SET_ACTIVITY");
+
+        let v: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(v["cmd"], "SET_ACTIVITY");
+        assert_eq!(v["args"]["pid"], 4242);
+        let act = &v["args"]["activity"];
+        assert_eq!(act["type"], 2);
+        assert_eq!(act["status_display_type"], 2);
+        assert_eq!(act["details"], "Midnight Groove");
+        assert_eq!(act["state"], "Nyan — Night Tape");
+        assert_eq!(act["timestamps"]["start"], now_s - 45);
+        assert_eq!(act["timestamps"]["end"], now_s - 45 + 200);
+        assert_eq!(
+            act["assets"]["large_image"],
+            "https://is1-ssl.mzstatic.com/image/thumb/cover/1000x1000bb.jpg"
+        );
+        assert_eq!(act["assets"]["large_text"], "Night Tape");
+    }
+
+    #[test]
+    fn set_activity_paused_omits_timestamps_or_clears_when_hidden() {
+        let track = RpcTrackState {
+            path: Some(PathBuf::from("C:\\Music\\A.wav")),
+            title: "X".to_string(), // 1-char title should be padded to >= 2 chars for Discord
+            artist: "Producer".to_string(),
+            album: String::new(),
+            playing: false,
+            position_secs: 12.0,
+            duration_secs: 120.0,
+        };
+        // When show_when_paused = true: omits timestamps, prefixes Paused, pads 1-char title
+        let json_str = build_set_activity_payload(99, 2, 1_750_000_000, &track, None, true)
+            .expect("paused track should build activity when show_when_paused=true");
+        let v: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        let act = &v["args"]["activity"];
+        assert_eq!(act["details"], "X ");
+        assert_eq!(act["state"], "Paused · Producer");
+        assert!(act.get("timestamps").is_none());
+        assert!(act.get("assets").is_none());
+
+        // When show_when_paused = false: returns None so caller clears presence
+        assert!(build_set_activity_payload(99, 3, 1_750_000_000, &track, None, false).is_none());
+    }
+
+    #[test]
+    fn clear_activity_sets_null_activity() {
+        let json_str = build_clear_activity_payload(555, 9);
+        let v: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(v["cmd"], "SET_ACTIVITY");
+        assert_eq!(v["args"]["pid"], 555);
+        assert!(v["args"]["activity"].is_null());
+    }
+}

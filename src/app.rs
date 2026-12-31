@@ -13,6 +13,7 @@ use crate::config::{AppConfig, VisualizerPosition, VisualizerPreset};
 use crate::converter::{
     AudioBitrate, ConvertFormat, ConvertJobRequest, ConvertOptions, ConverterManager,
 };
+use crate::discord_rpc::{DiscordRpcController, RpcConfig, RpcTrackState};
 use crate::dnd;
 use crate::downloader::{self, DownloadManager, ToolInstaller, ToolStatus};
 use crate::glass::{self, DecodedWallpaper, DragHitZones};
@@ -225,10 +226,11 @@ pub struct OpenSoundApp {
     last_audio_err: Option<String>,
     last_frame_at: Instant,
 
-    // Tray & Windows SMTC + cached active track cover art (used for Compact Playbar & SMTC!)
+    // Tray, Windows SMTC, Discord RPC & cached active track cover art
     tray: TrayController,
     tray_handler_installed: bool,
     smtc: SmtcController,
+    discord_rpc: DiscordRpcController,
     active_cover_path: Option<PathBuf>,
     active_cover_bytes: Option<Vec<u8>>,
     active_cover_tex: Option<TextureHandle>,
@@ -331,6 +333,12 @@ impl OpenSoundApp {
         let converter = ConverterManager::new(cfg.downloader.ffmpeg_path.clone());
         let studio_state = MediaStudioState::new(&cfg, &start_dir);
         let detected_oe = find_open_explorer_exe(&cfg.open_explorer_path);
+        let discord_rpc = DiscordRpcController::new(RpcConfig {
+            enabled: cfg.discord_rpc_enabled,
+            client_id: cfg.discord_client_id.clone(),
+            show_when_paused: cfg.discord_show_when_paused,
+            fetch_cover_art: cfg.discord_fetch_cover_art,
+        });
 
         let mut app = Self {
             cfg,
@@ -360,6 +368,7 @@ impl OpenSoundApp {
             tray: TrayController::new(),
             tray_handler_installed: false,
             smtc: SmtcController::new(),
+            discord_rpc,
             active_cover_path: None,
             active_cover_bytes: None,
             active_cover_tex: None,
@@ -482,6 +491,7 @@ impl OpenSoundApp {
     fn force_quit(&mut self, ctx: &egui::Context) {
         self.allow_close_now = true;
         self.flush_cfg_if_dirty(true);
+        self.discord_rpc.shutdown();
         self.tray.remove();
         ctx.send_viewport_cmd(ViewportCommand::Close);
     }
@@ -1686,6 +1696,7 @@ impl OpenSoundApp {
 impl eframe::App for OpenSoundApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.flush_cfg_if_dirty(true);
+        self.discord_rpc.shutdown();
         self.tray.remove();
     }
 
@@ -1901,14 +1912,25 @@ impl eframe::App for OpenSoundApp {
                         .to_string();
                     (ti, String::new(), String::new())
                 });
-            self.smtc.update_metadata(
-                Some(p.as_path()),
-                &title,
-                &artist,
-                &album,
-                self.active_cover_bytes.as_deref(),
-            );
-        }
+                self.smtc.update_metadata(
+                    Some(p.as_path()),
+                    &title,
+                    &artist,
+                    &album,
+                    self.active_cover_bytes.as_deref(),
+                );
+                self.discord_rpc.update_track(RpcTrackState {
+                    path: Some(p.clone()),
+                    title,
+                    artist,
+                    album,
+                    playing: snap.playing,
+                    position_secs: snap.position_secs,
+                    duration_secs: snap.duration_secs,
+                });
+            } else {
+                self.discord_rpc.update_track(RpcTrackState::default());
+            }
 
         if snap.playing {
             ctx.request_repaint_after(Duration::from_millis(16));
@@ -2567,8 +2589,12 @@ impl eframe::App for OpenSoundApp {
 
         // 9. Active Modal Overlay (Liquid Glass)
         if modal_open {
+            if matches!(self.modal, ActiveModal::Settings(_)) {
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
             let tools = self.current_tool_status();
             let probing = self.tool_probing.load(Ordering::Relaxed);
+            let rpc_status = self.discord_rpc.status();
             let act = modals::render_active_modal(
                 ctx,
                 &mut self.modal,
@@ -2576,6 +2602,7 @@ impl eframe::App for OpenSoundApp {
                 &tools,
                 probing,
                 &self.tool_installer,
+                &rpc_status,
                 &t,
             );
             match act {
@@ -2621,6 +2648,12 @@ impl eframe::App for OpenSoundApp {
                     self.downloader.update_config(self.cfg.downloader.clone());
                     self.converter
                         .update_ffmpeg_path(self.cfg.downloader.ffmpeg_path.clone());
+                    self.discord_rpc.update_config(RpcConfig {
+                        enabled: self.cfg.discord_rpc_enabled,
+                        client_id: self.cfg.discord_client_id.clone(),
+                        show_when_paused: self.cfg.discord_show_when_paused,
+                        fetch_cover_art: self.cfg.discord_fetch_cover_art,
+                    });
                     self.detected_open_explorer =
                         find_open_explorer_exe(&self.cfg.open_explorer_path);
                     if let ActiveModal::Settings(ref mut st) = self.modal {
@@ -2770,9 +2803,17 @@ impl OpenSoundApp {
                     );
                 }
 
-                // Register floating sidebar interior as native Win32 HTCAPTION window-drag zone;
-                // interactive rows, controls, scrollbar & resize handle are excluded below!
-                let drag_r = glass_r.shrink(4.0);
+                // Register the entire floating sidebar region (safely inset 6px from outer
+                // window edges so frameless resize borders stay active, stopping cleanly
+                // before the right-edge sidebar width resize handle) as native Win32 HTCAPTION
+                // window-drag surface — interactive buttons, rows & scrollbar are excluded below!
+                let drag_r = Rect::from_min_max(
+                    Pos2::new(panel_r.left() + 6.0, panel_r.top() + 6.0),
+                    Pos2::new(
+                        (glass_r.right() - 4.0).max(panel_r.left() + 6.0),
+                        (panel_r.bottom() - 6.0).max(panel_r.top() + 6.0),
+                    ),
+                );
                 if drag_r.is_positive() {
                     drag_zones.drag_rects.push(to_phys(drag_r));
                 }
