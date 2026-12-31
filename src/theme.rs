@@ -142,6 +142,15 @@ impl TahoeTheme {
     }
 
     pub fn apply_to_egui(&self, ctx: &egui::Context) {
+        // Explicitly pin egui's active Theme slot (Dark vs Light) so eframe's System theme
+        // preference never silently flips popups/menus back to the opposite OS theme when the
+        // user manually switches Dark <-> Light in Preferences!
+        ctx.set_theme(if self.dark {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        });
+
         let mut visuals = if self.dark {
             egui::Visuals::dark()
         } else {
@@ -152,8 +161,15 @@ impl TahoeTheme {
         visuals.window_fill = self.surface;
         visuals.window_stroke = Stroke::new(1.0, self.border);
         visuals.window_corner_radius = CornerRadius::same(10);
+        visuals.menu_corner_radius = CornerRadius::same(11);
         visuals.extreme_bg_color = self.waveform_bg;
         visuals.faint_bg_color = self.alternating_row;
+        visuals.popup_shadow = egui::Shadow {
+            offset: [0, 6],
+            blur: 18,
+            spread: 0,
+            color: Color32::from_black_alpha(if self.dark { 115 } else { 42 }),
+        };
 
         visuals.widgets.noninteractive.bg_fill = self.surface;
         visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, self.text);
@@ -171,6 +187,12 @@ impl TahoeTheme {
         visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, self.border);
         visuals.widgets.hovered.corner_radius = rad;
 
+        visuals.widgets.open.bg_fill = self.foreground;
+        visuals.widgets.open.weak_bg_fill = self.foreground;
+        visuals.widgets.open.fg_stroke = Stroke::new(1.0, self.text);
+        visuals.widgets.open.bg_stroke = Stroke::new(1.0, self.border);
+        visuals.widgets.open.corner_radius = rad;
+
         visuals.widgets.active.bg_fill = self.selection;
         visuals.widgets.active.fg_stroke = Stroke::new(1.0, self.text);
         visuals.widgets.active.bg_stroke = Stroke::new(1.0, self.accent);
@@ -180,13 +202,15 @@ impl TahoeTheme {
         visuals.selection.stroke = Stroke::new(1.0, self.accent);
         visuals.warn_fg_color = self.warning;
         visuals.error_fg_color = self.warning;
-        ctx.set_visuals(visuals);
 
-        let mut style = (*ctx.style()).clone();
-        style.spacing.item_spacing = Vec2::new(6.0, 4.0);
-        style.spacing.button_padding = Vec2::new(8.0, 4.0);
-        style.animation_time = 0.09;
-        ctx.set_style(style);
+        // Write into BOTH dark_style and light_style so no stale opposite-theme popup or
+        // menu frame can ever linger across manual or OS theme transitions.
+        ctx.all_styles_mut(|style| {
+            style.visuals = visuals.clone();
+            style.spacing.item_spacing = Vec2::new(6.0, 4.0);
+            style.spacing.button_padding = Vec2::new(8.0, 4.0);
+            style.animation_time = 0.09;
+        });
     }
 }
 
@@ -1627,8 +1651,238 @@ pub fn draw_segmented_glass_tabs(
     (outer, clicked_tab)
 }
 
-/// Attaches a native right-click Cut / Copy / Paste / Select All / Clear context menu to any
-/// `egui::TextEdit` response so right-clicking inside ANY text input field works cleanly.
+// ---------------------------------------------------------------------------
+// macOS 26 Tahoe GPU Liquid Glass Context Menus & Submenus
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+struct GlassMenuStyle {
+    dark: bool,
+    glass_on: bool,
+    glass_op: f32,
+    surface: Color32,
+    border: Color32,
+    text: Color32,
+    accent: Color32,
+}
+
+const GLASS_MENU_STYLE_ID: &str = "__opensound_glass_menu_style";
+const GLASS_MENU_MARGIN: f32 = 6.0;
+
+/// Syncs active theme & Liquid Glass parameters for all right-click context menus and submenus.
+pub fn sync_glass_menu_style(
+    ctx: &egui::Context,
+    t: &TahoeTheme,
+    glass_on: bool,
+    glass_op: f32,
+) {
+    let style = GlassMenuStyle {
+        dark: t.dark,
+        glass_on,
+        glass_op,
+        surface: t.surface,
+        border: t.border,
+        text: t.text,
+        accent: t.accent,
+    };
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(GLASS_MENU_STYLE_ID), style));
+}
+
+fn current_glass_menu_style(ctx: &egui::Context) -> GlassMenuStyle {
+    ctx.data(|d| d.get_temp::<GlassMenuStyle>(egui::Id::new(GLASS_MENU_STYLE_ID)))
+        .unwrap_or_else(|| {
+            let dark = ctx.style().visuals.dark_mode;
+            let t = if dark {
+                TahoeTheme::dark()
+            } else {
+                TahoeTheme::light()
+            };
+            GlassMenuStyle {
+                dark: t.dark,
+                glass_on: true,
+                glass_op: 0.68,
+                surface: t.surface,
+                border: t.border,
+                text: t.text,
+                accent: t.accent,
+            }
+        })
+}
+
+fn build_glass_menu_backdrop_shape(rect: Rect, gm: GlassMenuStyle) -> Shape {
+    const MENU_RADIUS: f32 = 11.0;
+    if gm.glass_on {
+        if let Some(shape) = liquid_glass_gl::make_gpu_liquid_glass_shape(
+            rect,
+            GlassDrawParams::menu(MENU_RADIUS, gm.dark, gm.glass_op, gm.surface),
+        ) {
+            return shape;
+        }
+    }
+
+    // Crisp elevated Apple squircle fallback when Liquid Glass is toggled off.
+    let mut shapes = Vec::with_capacity(4);
+    let (far_a, near_a) = if gm.dark { (64, 48) } else { (24, 16) };
+    let far_pts = squircle_points(
+        rect.translate(Vec2::new(0.0, 8.0)).expand(4.0),
+        MENU_RADIUS + 4.0,
+    );
+    if far_pts.len() >= 3 {
+        shapes.push(Shape::convex_polygon(
+            far_pts,
+            Color32::from_black_alpha(far_a),
+            Stroke::NONE,
+        ));
+    }
+    let near_pts = squircle_points(
+        rect.translate(Vec2::new(0.0, 3.0)).expand(1.0),
+        MENU_RADIUS + 1.0,
+    );
+    if near_pts.len() >= 3 {
+        shapes.push(Shape::convex_polygon(
+            near_pts,
+            Color32::from_black_alpha(near_a),
+            Stroke::NONE,
+        ));
+    }
+    let body_pts = squircle_points(rect, MENU_RADIUS);
+    if body_pts.len() >= 3 {
+        shapes.push(Shape::convex_polygon(
+            body_pts.clone(),
+            gm.surface,
+            Stroke::NONE,
+        ));
+        shapes.push(Shape::closed_line(body_pts, Stroke::new(1.0, gm.border)));
+    }
+    Shape::Vec(shapes)
+}
+
+fn configure_glass_menu_items_ui(ui: &mut egui::Ui, gm: GlassMenuStyle) {
+    let hover_fill = Color32::from_rgba_unmultiplied(
+        gm.accent.r(),
+        gm.accent.g(),
+        gm.accent.b(),
+        if gm.dark { 220 } else { 228 },
+    );
+    let active_fill = Color32::from_rgba_unmultiplied(
+        gm.accent.r(),
+        gm.accent.g(),
+        gm.accent.b(),
+        242,
+    );
+    let open_fill = if gm.dark {
+        Color32::from_white_alpha(26)
+    } else {
+        Color32::from_black_alpha(15)
+    };
+    let sep_col = if gm.dark {
+        Color32::from_white_alpha(30)
+    } else {
+        Color32::from_black_alpha(24)
+    };
+    let item_rad = CornerRadius::same(6);
+
+    let s = ui.style_mut();
+    s.spacing.button_padding = Vec2::new(10.0, 4.0);
+    s.spacing.item_spacing = Vec2::new(6.0, 2.0);
+    s.spacing.interact_size.y = 24.0;
+    s.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, gm.text);
+    s.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, sep_col);
+    s.visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+    s.visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+    s.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, gm.text);
+    s.visuals.widgets.inactive.corner_radius = item_rad;
+    s.visuals.widgets.hovered.bg_fill = hover_fill;
+    s.visuals.widgets.hovered.weak_bg_fill = hover_fill;
+    s.visuals.widgets.hovered.bg_stroke = Stroke::NONE;
+    s.visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    s.visuals.widgets.hovered.corner_radius = item_rad;
+    s.visuals.widgets.active.bg_fill = active_fill;
+    s.visuals.widgets.active.weak_bg_fill = active_fill;
+    s.visuals.widgets.active.bg_stroke = Stroke::NONE;
+    s.visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    s.visuals.widgets.active.corner_radius = item_rad;
+    s.visuals.widgets.open.bg_fill = open_fill;
+    s.visuals.widgets.open.weak_bg_fill = open_fill;
+    s.visuals.widgets.open.bg_stroke = Stroke::NONE;
+    s.visuals.widgets.open.fg_stroke = Stroke::new(1.0, gm.text);
+    s.visuals.widgets.open.corner_radius = item_rad;
+}
+
+fn render_inside_glass_menu<R>(
+    ui: &mut egui::Ui,
+    gm: GlassMenuStyle,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    configure_glass_menu_items_ui(ui, gm);
+    // Reserve a painter slot strictly behind every menu item with an unclipped screen rect
+    // so the elevated Liquid Glass SDF drop shadow bleeds smoothly past the menu edges.
+    let bg_painter = ui.painter().with_clip_rect(ui.ctx().screen_rect());
+    let bg_slot = bg_painter.add(Shape::Noop);
+    let out = add_contents(ui);
+    if !ui.is_sizing_pass() {
+        let outer_r = ui.min_rect().expand(GLASS_MENU_MARGIN);
+        if outer_r.is_positive() {
+            bg_painter.set(bg_slot, build_glass_menu_backdrop_shape(outer_r, gm));
+        }
+    }
+    out
+}
+
+/// Renders a macOS 26 Tahoe GPU Liquid Glass right-click context menu on `resp`.
+/// Always tracks the active manual/system Dark & Light theme with zero opaque egui box behind it.
+pub fn glass_context_menu(
+    resp: &egui::Response,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> Option<egui::InnerResponse<()>> {
+    let ctx = resp.ctx.clone();
+    let gm = current_glass_menu_style(&ctx);
+
+    let prev = ctx.style();
+    let prev_fill = prev.visuals.window_fill;
+    let prev_stroke = prev.visuals.window_stroke;
+    let prev_shadow = prev.visuals.popup_shadow;
+    let prev_margin = prev.spacing.menu_margin;
+
+    // Make `Frame::menu` transparent during the synchronous popup render so our GPU Liquid
+    // Glass shader samples live content directly behind the menu (and its submenus).
+    ctx.style_mut(|s| {
+        s.visuals.window_fill = Color32::TRANSPARENT;
+        s.visuals.window_stroke = Stroke::NONE;
+        s.visuals.popup_shadow = egui::Shadow::NONE;
+        s.spacing.menu_margin = egui::Margin::same(GLASS_MENU_MARGIN as i8);
+    });
+
+    let res = resp.context_menu(|ui| {
+        ui.set_min_width(164.0);
+        render_inside_glass_menu(ui, gm, add_contents);
+    });
+
+    ctx.style_mut(|s| {
+        s.visuals.window_fill = prev_fill;
+        s.visuals.window_stroke = prev_stroke;
+        s.visuals.popup_shadow = prev_shadow;
+        s.spacing.menu_margin = prev_margin;
+    });
+
+    res
+}
+
+/// Renders a cascading submenu inside `glass_context_menu` with matching GPU Liquid Glass.
+pub fn glass_submenu<R>(
+    ui: &mut egui::Ui,
+    title: impl Into<egui::WidgetText>,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    let gm = current_glass_menu_style(ui.ctx());
+    ui.menu_button(title, |ui| {
+        ui.set_min_width(172.0);
+        render_inside_glass_menu(ui, gm, add_contents)
+    })
+}
+
+/// Attaches a native right-click Cut / Copy / Paste / Select All / Clear Liquid Glass context
+/// menu to any `egui::TextEdit` response so right-clicking inside ANY text input field works cleanly.
 /// Returns `true` if the buffer was modified (Cut, Paste, or Clear).
 pub fn attach_text_edit_context_menu(
     resp: &egui::Response,
@@ -1639,8 +1893,8 @@ pub fn attach_text_edit_context_menu(
     let ctx = resp.ctx.clone();
     let id = resp.id;
 
-    resp.context_menu(|ui| {
-        ui.set_min_width(140.0);
+    glass_context_menu(resp, |ui| {
+        ui.set_min_width(148.0);
 
         let char_len = text.chars().count();
         let (sel_start, sel_end) = egui::TextEdit::load_state(&ctx, id)

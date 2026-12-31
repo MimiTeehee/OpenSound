@@ -236,7 +236,7 @@ pub fn build_set_activity_payload(
 
     if let Some(url) = cover_url
         .map(str::trim)
-        .filter(|u| u.starts_with("https://") && u.len() <= 256)
+        .filter(|u| metadata_lookup::is_valid_cover_url(u))
     {
         let mut assets = serde_json::Map::new();
         assets.insert("large_image".to_string(), serde_json::json!(url));
@@ -264,36 +264,288 @@ pub fn build_set_activity_payload(
     )
 }
 
+fn path_cover_key(path: &std::path::Path) -> String {
+    format!("path:{}", path.to_string_lossy().to_ascii_lowercase())
+}
+
+fn track_cover_key(artist: &str, title: &str) -> Option<String> {
+    let a = metadata_lookup::clean_genius_artist(artist).to_ascii_lowercase();
+    let t = title.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return None;
+    }
+    Some(format!("track:{a}|{t}"))
+}
+
 fn cover_cache_key(track: &RpcTrackState) -> Option<String> {
     let path = track.path.as_ref()?;
-    let artist = track.artist.trim().to_ascii_lowercase();
     let title = if !track.title.trim().is_empty() {
-        track.title.trim().to_ascii_lowercase()
+        track.title.trim().to_string()
     } else {
         path.file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .trim()
-            .to_ascii_lowercase()
+            .to_string()
     };
-    if title.is_empty() {
-        return None;
-    }
-    Some(format!("{artist}|{title}"))
+    track_cover_key(&track.artist, &title)
 }
 
-fn title_words_match(query_title: &str, match_title: &str) -> bool {
-    let m_lc = match_title.to_ascii_lowercase();
-    let words: Vec<String> = query_title
-        .to_ascii_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.len() >= 3)
-        .map(str::to_string)
-        .collect();
-    if words.is_empty() {
-        return false;
+fn remembered_covers_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("OpenSound").join("rpc_covers.json"))
+}
+
+fn load_remembered_covers() -> HashMap<String, String> {
+    let Some(p) = remembered_covers_path() else {
+        return HashMap::new();
+    };
+    let Ok(raw) = std::fs::read_to_string(&p) else {
+        return HashMap::new();
+    };
+    let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&raw) else {
+        return HashMap::new();
+    };
+    map.into_iter()
+        .filter(|(_, u)| metadata_lookup::is_valid_cover_url(u))
+        .collect()
+}
+
+fn save_remembered_covers(map: &HashMap<String, String>) {
+    let Some(p) = remembered_covers_path() else {
+        return;
+    };
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
     }
-    words.iter().any(|w| m_lc.contains(w.as_str()))
+    if let Ok(json) = serde_json::to_string_pretty(map) {
+        let _ = std::fs::write(&p, json);
+    }
+}
+
+/// Strips parenthetical feature/production clutter like `(w/ Sudi)`, `(feat. X)`, `(Prod. Y)`,
+/// and `[Official Audio]` from a track title for cleaner online lookup & comparison.
+pub fn clean_track_title(raw: &str) -> String {
+    let s = metadata_lookup::clean_genius_text(raw)
+        .replace(['\u{2018}', '\u{2019}', '`'], "'");
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s.as_str();
+    while let Some(open) = rest.find(['(', '[']) {
+        let close_ch = if rest.as_bytes()[open] == b'(' { ')' } else { ']' };
+        if let Some(rel_close) = rest[open + 1..].find(close_ch) {
+            let inside = rest[open + 1..open + 1 + rel_close].trim();
+            let lc = inside.to_ascii_lowercase();
+            let is_clutter = lc.starts_with("w/")
+                || lc.starts_with("w ")
+                || lc.starts_with("feat")
+                || lc.starts_with("ft.")
+                || lc.starts_with("ft ")
+                || lc.starts_with("with ")
+                || lc.starts_with("prod")
+                || lc.starts_with("official")
+                || lc.contains("lyrics")
+                || lc.contains("audio")
+                || lc.contains("video");
+            if is_clutter {
+                out.push_str(&rest[..open]);
+                rest = &rest[open + 1 + rel_close + 1..];
+                continue;
+            }
+        }
+        out.push_str(&rest[..open + 1]);
+        rest = &rest[open + 1..];
+    }
+    out.push_str(rest);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Extracts the primary artist name from multi-artist credits like `"Spira me & with3r"`
+/// or `"Dion feat. Sudi"`.
+pub fn primary_artist_name(raw: &str) -> String {
+    let cleaned = metadata_lookup::clean_genius_artist(raw)
+        .replace(['\u{2018}', '\u{2019}', '`'], "'");
+    let lc = cleaned.to_ascii_lowercase();
+    let mut cut = cleaned.len();
+    for sep in [" & ", ", ", " feat. ", " feat ", " ft. ", " ft ", " x ", " / "] {
+        if let Some(idx) = lc.find(sep) {
+            if idx >= 2 && idx < cut {
+                cut = idx;
+            }
+        }
+    }
+    cleaned[..cut].trim().to_string()
+}
+
+fn alnum_tokens(s: &str) -> Vec<String> {
+    let norm = s
+        .replace(['\u{2018}', '\u{2019}', '\'', '`'], "")
+        .to_ascii_lowercase();
+    norm.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn alnum_compact(s: &str) -> String {
+    alnum_tokens(s).concat()
+}
+
+/// Scores an online search candidate against `(query_title, query_artist)`.
+/// Returns `Some((score, valid_cover_url))` only when BOTH title and artist (if known) genuinely
+/// match and the cover URL is a real non-placeholder HTTPS URL (`<= 256` chars).
+pub fn score_cover_match(
+    query_title: &str,
+    query_artist: &str,
+    m: &metadata_lookup::OnlineTrackMatch,
+) -> Option<(i32, String)> {
+    let url = m
+        .cover_url
+        .as_deref()
+        .filter(|u| metadata_lookup::is_valid_cover_url(u))
+        .or_else(|| {
+            m.thumb_url
+                .as_deref()
+                .filter(|u| metadata_lookup::is_valid_cover_url(u))
+        })?
+        .trim()
+        .to_string();
+
+    let qt_clean = clean_track_title(query_title);
+    let mt_clean = clean_track_title(&m.title);
+    let qt_compact = alnum_compact(&qt_clean);
+    let mt_compact = alnum_compact(&mt_clean);
+    if qt_compact.is_empty() || mt_compact.is_empty() {
+        return None;
+    }
+
+    // 1. Title score (exact compact match handles "#FR", "Ph.D." == "PhD", "Can't" == "Can’t";
+    //    token match uses exact whole words so "President" never falsely matches "Presidential").
+    let title_score = if qt_compact == mt_compact {
+        100
+    } else {
+        let q_toks = alnum_tokens(&qt_clean);
+        let m_toks = alnum_tokens(&mt_clean);
+        if q_toks.is_empty() || m_toks.is_empty() {
+            return None;
+        }
+        let matched = q_toks
+            .iter()
+            .filter(|qt| m_toks.iter().any(|mt| mt == *qt))
+            .count();
+        if matched == 0 || matched * 100 < q_toks.len() * 65 {
+            return None;
+        }
+        let extra = m_toks.len().saturating_sub(matched) as i32;
+        (80 - extra * 8).max(40)
+    };
+
+    // 2. Artist score (required when query_artist is non-empty so wrong artists are rejected!)
+    let qa_clean = metadata_lookup::clean_genius_artist(query_artist);
+    let artist_score = if qa_clean.is_empty() {
+        0
+    } else {
+        let ma_clean = metadata_lookup::clean_genius_artist(&m.artist);
+        let qa_prim = primary_artist_name(&qa_clean);
+        let ma_prim = primary_artist_name(&ma_clean);
+        let qa_c = alnum_compact(&qa_clean);
+        let ma_c = alnum_compact(&ma_clean);
+        let qap_c = alnum_compact(&qa_prim);
+        let map_c = alnum_compact(&ma_prim);
+
+        if qa_c == ma_c || (!qap_c.is_empty() && qap_c == map_c) {
+            80
+        } else {
+            let q_toks = alnum_tokens(&qa_prim);
+            let m_toks = alnum_tokens(&ma_clean);
+            let q_all_toks = alnum_tokens(&qa_clean);
+            let m_prim_toks = alnum_tokens(&ma_prim);
+            let q_in_m = !q_toks.is_empty()
+                && q_toks.iter().all(|t| m_toks.iter().any(|mt| mt == t));
+            let m_in_q = !m_prim_toks.is_empty()
+                && m_prim_toks.iter().all(|t| q_all_toks.iter().any(|qt| qt == t));
+            if q_in_m && m_toks.len() <= q_toks.len() + 2 {
+                65
+            } else if m_in_q {
+                60
+            } else {
+                return None;
+            }
+        }
+    };
+
+    let full_res_bonus = if m
+        .cover_url
+        .as_deref()
+        .is_some_and(metadata_lookup::is_valid_cover_url)
+    {
+        5
+    } else {
+        0
+    };
+    Some((title_score + artist_score + full_res_bonus, url))
+}
+
+pub fn pick_best_cover(
+    matches: &[metadata_lookup::OnlineTrackMatch],
+    query_title: &str,
+    query_artist: &str,
+) -> Option<String> {
+    matches
+        .iter()
+        .filter_map(|m| score_cover_match(query_title, query_artist, m))
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, url)| url)
+}
+
+/// Builds deduplicated Genius & general search queries for a track (handles Genius artist
+/// disambiguations like `Dion (Rap)`, multi-artist credits, and `(w/ ...)` title suffixes).
+pub fn build_cover_search_queries(
+    path: &std::path::Path,
+    artist: &str,
+    title: &str,
+) -> (Vec<String>, Vec<String>) {
+    let mut genius = Vec::new();
+    let mut general = Vec::new();
+    let push_uniq = |vec: &mut Vec<String>, s: String| {
+        let trimmed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        if trimmed.len() >= 2
+            && !vec
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&trimmed))
+        {
+            vec.push(trimmed);
+        }
+    };
+
+    let clean_a = metadata_lookup::clean_genius_artist(artist);
+    let prim_a = primary_artist_name(&clean_a);
+    let raw_t = if !title.trim().is_empty() {
+        title.trim().to_string()
+    } else {
+        let tags = TrackTags::default();
+        metadata_lookup::default_query_for_track(path, &tags)
+    };
+    let clean_t = clean_track_title(&raw_t);
+    let eff_t = if clean_t.is_empty() { raw_t } else { clean_t };
+
+    if !clean_a.is_empty() {
+        push_uniq(&mut general, format!("{clean_a} {eff_t}"));
+        push_uniq(&mut genius, format!("{clean_a} {eff_t}"));
+        if !prim_a.is_empty() && !prim_a.eq_ignore_ascii_case(&clean_a) {
+            push_uniq(&mut general, format!("{prim_a} {eff_t}"));
+            push_uniq(&mut genius, format!("{prim_a} {eff_t}"));
+        }
+        // Genius disambiguates many independent/underground artists with "(Rap)" (e.g. "Dion (Rap)");
+        // querying with "(Rap)" finds exact matches like "Dion (Rap) - Ends" when plain "Dion Ends" fails!
+        if !prim_a.is_empty() {
+            push_uniq(&mut genius, format!("{prim_a} (Rap) {eff_t}"));
+            push_uniq(&mut genius, format!("{eff_t} {prim_a}"));
+        }
+    } else {
+        push_uniq(&mut general, eff_t.clone());
+        push_uniq(&mut genius, eff_t);
+    }
+
+    (genius, general)
 }
 
 fn now_unix_secs() -> i64 {
@@ -526,6 +778,9 @@ struct SharedState {
     generation: u64,
     shutdown: bool,
     status: RpcConnectionStatus,
+    /// Persistent user-applied cover URLs (from Genius / iTunes / Deezer Tag Editor Apply).
+    remembered_covers: HashMap<String, String>,
+    /// Transient session cover lookup cache (`track_key -> Option<url>`).
     cover_cache: HashMap<String, Option<String>>,
     cover_in_flight: Option<String>,
 }
@@ -550,6 +805,7 @@ impl DiscordRpcController {
                 generation: 1,
                 shutdown: false,
                 status: initial_status,
+                remembered_covers: load_remembered_covers(),
                 cover_cache: HashMap::new(),
                 cover_in_flight: None,
             }),
@@ -568,10 +824,79 @@ impl DiscordRpcController {
         let (lock, cvar) = &*self.shared;
         if let Ok(mut st) = lock.lock() {
             if st.cfg != cfg {
+                let token_changed =
+                    st.cfg.genius_api_token.trim() != cfg.genius_api_token.trim();
+                let fetch_turned_on = !st.cfg.fetch_cover_art && cfg.fetch_cover_art;
                 st.cfg = cfg;
+                if token_changed || fetch_turned_on {
+                    st.cover_cache.clear();
+                    st.cover_in_flight = None;
+                }
                 st.generation = st.generation.wrapping_add(1);
                 cvar.notify_all();
             }
+        }
+    }
+
+    /// Remembers (or clears) the exact online artwork URL applied in Tag Editor (e.g. from Genius)
+    /// so Discord RPC immediately displays the exact selected cover without fragile re-searching.
+    pub fn remember_cover_url(
+        &self,
+        paths: &[PathBuf],
+        artist: &str,
+        title: &str,
+        cover_url: Option<&str>,
+        cover_changed: bool,
+    ) {
+        let valid_url = cover_url
+            .map(str::trim)
+            .filter(|u| metadata_lookup::is_valid_cover_url(u))
+            .map(str::to_string);
+        let tkey = track_cover_key(artist, title);
+        let (lock, cvar) = &*self.shared;
+        let snapshot_to_save = if let Ok(mut st) = lock.lock() {
+            let mut persisted_dirty = false;
+            if let Some(ref url) = valid_url {
+                for p in paths {
+                    st.remembered_covers.insert(path_cover_key(p), url.clone());
+                    persisted_dirty = true;
+                }
+                if let Some(ref tk) = tkey {
+                    st.remembered_covers.insert(tk.clone(), url.clone());
+                    st.cover_cache.insert(tk.clone(), Some(url.clone()));
+                    persisted_dirty = true;
+                }
+            } else if cover_changed {
+                for p in paths {
+                    if st.remembered_covers.remove(&path_cover_key(p)).is_some() {
+                        persisted_dirty = true;
+                    }
+                }
+                if let Some(ref tk) = tkey {
+                    st.cover_cache.remove(tk);
+                }
+            } else if let Some(ref tk) = tkey {
+                // Tags were edited (title/artist may now resolve cleanly!) — clear stale miss
+                if matches!(st.cover_cache.get(tk), Some(None)) {
+                    st.cover_cache.remove(tk);
+                }
+            }
+            if st.remembered_covers.len() > 2000 {
+                st.remembered_covers.clear();
+                persisted_dirty = true;
+            }
+            st.generation = st.generation.wrapping_add(1);
+            cvar.notify_all();
+            if persisted_dirty {
+                Some(st.remembered_covers.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(map) = snapshot_to_save {
+            thread::spawn(move || save_remembered_covers(&map));
         }
     }
 
@@ -664,71 +989,86 @@ fn spawn_cover_lookup_if_needed(
         st.cfg.genius_api_token.trim().to_string()
     };
 
-    let tags = TrackTags {
-        title: track.title.clone(),
-        artist: track.artist.clone(),
-        album: track.album.clone(),
-        ..Default::default()
-    };
-    let query = metadata_lookup::default_query_for_track(&path, &tags);
     let title_for_check = if !track.title.trim().is_empty() {
         track.title.clone()
     } else {
-        query.clone()
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string()
     };
+    let artist_for_check = track.artist.clone();
+    let (genius_queries, general_queries) =
+        build_cover_search_queries(&path, &artist_for_check, &title_for_check);
     let shared_bg = Arc::clone(shared);
 
     let _ = thread::Builder::new()
         .name("opensound-rpc-cover".to_string())
         .spawn(move || {
-            let pick_cover = |matches: Vec<metadata_lookup::OnlineTrackMatch>| -> Option<String> {
-                matches.into_iter().find_map(|m| {
-                    if title_words_match(&title_for_check, &m.title) {
-                        m.cover_url.or(m.thumb_url)
-                    } else {
-                        None
-                    }
-                })
-            };
-            let cover_url = if query.trim().len() >= 2 {
-                // Prioritize Genius by default whenever the user has saved a Genius API token
-                let genius = if !genius_token.is_empty() {
-                    metadata_lookup::winhttp_get_bytes(
-                        &metadata_lookup::build_genius_search_url(&query),
+            let mut cover_url: Option<String> = None;
+
+            // 1. Prioritize Genius whenever the user has saved a Genius API token
+            if !genius_token.is_empty() {
+                for q in &genius_queries {
+                    if let Some(matches) = metadata_lookup::winhttp_get_bytes(
+                        &metadata_lookup::build_genius_search_url(q),
                         Some(&genius_token),
                     )
                     .ok()
                     .and_then(|b| String::from_utf8(b).ok())
                     .map(|s| metadata_lookup::parse_genius_response(&s))
-                    .and_then(pick_cover)
-                } else {
-                    None
-                };
+                    {
+                        if let Some(found) =
+                            pick_best_cover(&matches, &title_for_check, &artist_for_check)
+                        {
+                            cover_url = Some(found);
+                            break;
+                        }
+                    }
+                }
+            }
 
-                genius
-                    .or_else(|| {
-                        metadata_lookup::winhttp_get_bytes(
-                            &metadata_lookup::build_itunes_search_url(&query),
-                            None,
-                        )
-                        .ok()
-                        .and_then(|b| String::from_utf8(b).ok())
-                        .map(|s| metadata_lookup::parse_itunes_response(&s))
-                        .and_then(pick_cover)
-                    })
-                    .or_else(|| {
-                        metadata_lookup::winhttp_get_bytes(
-                            &metadata_lookup::build_deezer_search_url(&query),
-                            None,
-                        )
-                        .ok()
-                        .and_then(|b| String::from_utf8(b).ok())
-                        .map(|s| metadata_lookup::parse_deezer_response(&s))
-                        .and_then(pick_cover)
-                    })
-            } else {
-                None
-            };
+            // 2. Fallback to iTunes Search API
+            if cover_url.is_none() {
+                for q in &general_queries {
+                    if let Some(matches) = metadata_lookup::winhttp_get_bytes(
+                        &metadata_lookup::build_itunes_search_url(q),
+                        None,
+                    )
+                    .ok()
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .map(|s| metadata_lookup::parse_itunes_response(&s))
+                    {
+                        if let Some(found) =
+                            pick_best_cover(&matches, &title_for_check, &artist_for_check)
+                        {
+                            cover_url = Some(found);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // 3. Fallback to Deezer Search API
+            if cover_url.is_none() {
+                for q in &general_queries {
+                    if let Some(matches) = metadata_lookup::winhttp_get_bytes(
+                        &metadata_lookup::build_deezer_search_url(q),
+                        None,
+                    )
+                    .ok()
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .map(|s| metadata_lookup::parse_deezer_response(&s))
+                    {
+                        if let Some(found) =
+                            pick_best_cover(&matches, &title_for_check, &artist_for_check)
+                        {
+                            cover_url = Some(found);
+                            break;
+                        }
+                    }
+                }
+            }
 
             let (lock, cvar) = &*shared_bg;
             if let Ok(mut st) = lock.lock() {
@@ -746,6 +1086,29 @@ fn spawn_cover_lookup_if_needed(
                 }
             }
         });
+}
+
+fn lookup_cached_or_remembered_cover(st: &SharedState) -> Option<String> {
+    if let Some(ref p) = st.track.path {
+        if let Some(u) = st.remembered_covers.get(&path_cover_key(p)) {
+            if metadata_lookup::is_valid_cover_url(u) {
+                return Some(u.clone());
+            }
+        }
+    }
+    if let Some(tk) = cover_cache_key(&st.track) {
+        if let Some(u) = st.remembered_covers.get(&tk) {
+            if metadata_lookup::is_valid_cover_url(u) {
+                return Some(u.clone());
+            }
+        }
+        if let Some(Some(u)) = st.cover_cache.get(&tk) {
+            if metadata_lookup::is_valid_cover_url(u) {
+                return Some(u.clone());
+            }
+        }
+    }
+    None
 }
 
 fn rpc_worker_loop(shared: Arc<(Mutex<SharedState>, Condvar)>) {
@@ -777,8 +1140,7 @@ fn rpc_worker_loop(shared: Arc<(Mutex<SharedState>, Condvar)>) {
                 };
                 st = guard;
             }
-            let cover = cover_cache_key(&st.track)
-                .and_then(|k| st.cover_cache.get(&k).cloned().flatten());
+            let cover = lookup_cached_or_remembered_cover(&st);
             (
                 st.cfg.clone(),
                 st.track.clone(),
@@ -1094,5 +1456,90 @@ mod tests {
         assert_eq!(v["cmd"], "SET_ACTIVITY");
         assert_eq!(v["args"]["pid"], 555);
         assert!(v["args"]["activity"].is_null());
+    }
+
+    #[test]
+    fn genius_cover_matching_handles_short_titles_disambig_and_rejects_wrong_artists() {
+        use crate::metadata_lookup::{LookupSource, OnlineTrackMatch};
+
+        let mk = |artist: &str, title: &str, url: &str| OnlineTrackMatch {
+            source: LookupSource::Genius,
+            song_id: None,
+            title: title.to_string(),
+            artist: artist.to_string(),
+            album: String::new(),
+            year: String::new(),
+            genre: String::new(),
+            bpm: None,
+            cover_url: Some(url.to_string()),
+            thumb_url: None,
+            thumb_bytes: None,
+        };
+
+        // 1. Short 2-char title ("#FR") & Genius disambiguation ("Dion (Rap)")
+        let fr_matches = vec![
+            mk("Kanye West", "Rap City Freestyle", "https://images.genius.com/wrong.jpg"),
+            mk("Dion (Rap)", "#FR", "https://images.genius.com/fr.500x500x1.jpg"),
+        ];
+        assert_eq!(
+            pick_best_cover(&fr_matches, "#FR", "Dion").as_deref(),
+            Some("https://images.genius.com/fr.500x500x1.jpg")
+        );
+
+        // 2. Punctuated short title ("Ph.D." vs "PhD")
+        let phd_matches = vec![mk(
+            "Spira me",
+            "PhD",
+            "https://images.genius.com/phd.500x500x1.jpg",
+        )];
+        assert_eq!(
+            pick_best_cover(&phd_matches, "Ph.D.", "Spira Me").as_deref(),
+            Some("https://images.genius.com/phd.500x500x1.jpg")
+        );
+
+        // 3. Rejects placeholder default_cover_image.png & wrong artist ("Kanye West - Presidential")
+        let bad_matches = vec![
+            mk(
+                "Dion (Rap)",
+                "Ends",
+                "https://assets.genius.com/images/default_cover_image.png",
+            ),
+            mk(
+                "Kanye West",
+                "Presidential Campaign Rally Speech",
+                "https://images.genius.com/kanye.jpg",
+            ),
+        ];
+        assert!(pick_best_cover(&bad_matches, "Ends", "Dion").is_none());
+        assert!(pick_best_cover(&bad_matches, "President", "Dion").is_none());
+
+        // 4. Strips "(w/ Sudi)" feature clutter and matches multi-artist credits
+        let ff_matches = vec![mk(
+            "Dion (Rap)",
+            "Feel Free",
+            "https://images.genius.com/ff.500x500x1.jpg",
+        )];
+        assert_eq!(
+            pick_best_cover(&ff_matches, "Feel Free (w/ Sudi)", "Dion").as_deref(),
+            Some("https://images.genius.com/ff.500x500x1.jpg")
+        );
+        let fm_matches = vec![mk(
+            "Spira me",
+            "Find Myself",
+            "https://images.genius.com/fm.500x500x1.jpg",
+        )];
+        assert_eq!(
+            pick_best_cover(&fm_matches, "Find Myself", "Spira me & with3r").as_deref(),
+            Some("https://images.genius.com/fm.500x500x1.jpg")
+        );
+
+        // 5. Query builder includes Genius "(Rap)" disambiguation fallback for "Dion Ends"
+        let (gq, _) = build_cover_search_queries(
+            std::path::Path::new("C:\\Music\\Ends.mp3"),
+            "Dion",
+            "Ends",
+        );
+        assert!(gq.iter().any(|q| q == "Dion Ends"));
+        assert!(gq.iter().any(|q| q == "Dion (Rap) Ends"));
     }
 }

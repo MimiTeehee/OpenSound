@@ -77,6 +77,23 @@ impl GlassDrawParams {
             warp_px: 10.0,
         }
     }
+
+    /// Floating macOS 26 Tahoe Liquid Glass context menu / submenu: refracts live window
+    /// content behind the popup with crisp specular rims and a readability floor so labels
+    /// remain legible over bright album art or active highlights.
+    pub fn menu(radius: f32, is_dark: bool, opacity: f32, tint: Color32) -> Self {
+        let min_op = if is_dark { 0.56 } else { 0.64 };
+        Self {
+            radius,
+            is_dark,
+            opacity: opacity.max(min_op).clamp(0.20, 1.00),
+            tint,
+            source: GlassBackdrop::Framebuffer,
+            elevated: true,
+            bezel_px: 7.5,
+            warp_px: 9.0,
+        }
+    }
 }
 
 const VERT_SRC: &str = r#"#version 330 core
@@ -662,10 +679,11 @@ fn intersect_scissor(
     (x0, y0, (x1 - x0).max(0), (y1 - y0).max(0))
 }
 
-/// Enqueues a GPU-accelerated Apple Liquid Glass v4.1 pass over `rect`.
-pub fn paint_gpu_liquid_glass_panel(p: &Painter, rect: Rect, params: GlassDrawParams) {
+/// Builds a GPU-accelerated Apple Liquid Glass v4.1 callback `Shape` over `rect`.
+/// Returns `None` when `rect` is degenerate.
+pub fn make_gpu_liquid_glass_shape(rect: Rect, params: GlassDrawParams) -> Option<egui::Shape> {
     if !rect.is_positive() || rect.width() < 4.0 || rect.height() < 4.0 {
-        return;
+        return None;
     }
 
     let shadow_expand = if params.elevated { 18.0 } else { 1.5 };
@@ -892,10 +910,17 @@ pub fn paint_gpu_liquid_glass_panel(p: &Painter, rect: Rect, params: GlassDrawPa
         });
     });
 
-    p.add(egui::Shape::Callback(PaintCallback {
+    Some(egui::Shape::Callback(PaintCallback {
         rect: paint_rect,
         callback: Arc::new(cb),
-    }));
+    }))
+}
+
+/// Enqueues a GPU-accelerated Apple Liquid Glass v4.1 pass over `rect`.
+pub fn paint_gpu_liquid_glass_panel(p: &Painter, rect: Rect, params: GlassDrawParams) {
+    if let Some(shape) = make_gpu_liquid_glass_shape(rect, params) {
+        p.add(shape);
+    }
 }
 
 #[cfg(test)]

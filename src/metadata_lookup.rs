@@ -377,6 +377,16 @@ pub fn clean_genius_artist(raw: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Returns `true` iff `url` is a real, non-placeholder HTTPS artwork URL acceptable to Discord RPC.
+pub fn is_valid_cover_url(url: &str) -> bool {
+    let u = url.trim();
+    if !u.starts_with("https://") || u.len() > 256 {
+        return false;
+    }
+    let lc = u.to_ascii_lowercase();
+    !lc.contains("default_cover_image") && !lc.contains("default_avatar")
+}
+
 pub fn parse_genius_response(json_str: &str) -> Vec<OnlineTrackMatch> {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) else {
         return Vec::new();
@@ -421,11 +431,13 @@ pub fn parse_genius_response(json_str: &str) -> Vec<OnlineTrackMatch> {
             .get("song_art_image_url")
             .or_else(|| res.get("header_image_url"))
             .and_then(|v| v.as_str())
+            .filter(|u| is_valid_cover_url(u))
             .map(str::to_string);
         let thumb_url = res
             .get("song_art_image_thumbnail_url")
             .or_else(|| res.get("header_image_thumbnail_url"))
             .and_then(|v| v.as_str())
+            .filter(|u| is_valid_cover_url(u))
             .map(str::to_string);
 
         let song_id = res.get("id").and_then(|v| v.as_u64());

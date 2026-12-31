@@ -84,6 +84,9 @@ pub struct TagEditorState {
     pub cover_bytes: Option<Vec<u8>>,
     pub cover_tex: Option<TextureHandle>,
     pub cover_changed: bool,
+    /// Exact online artwork URL chosen via Tag Editor lookup (Genius / iTunes / Deezer)
+    /// so Discord RPC displays it immediately without needing to re-query.
+    pub applied_cover_url: Option<String>,
     pub error: Option<String>,
 
     // Online Lookup (defaults to Genius automatically when a Genius API token is configured)
@@ -163,6 +166,7 @@ impl TagEditorState {
             cover_bytes,
             cover_tex,
             cover_changed: false,
+            applied_cover_url: None,
             error: None,
             lookup_query,
             lookup_provider: LookupProvider::default_for_token(genius_token),
@@ -279,6 +283,17 @@ impl TagEditorState {
             self.bpm = b.clone();
             self.touched[8] = true;
         }
+        // Remember exact Genius/iTunes/Deezer artwork URL for Discord RPC
+        self.applied_cover_url = m
+            .cover_url
+            .as_deref()
+            .filter(|u| metadata_lookup::is_valid_cover_url(u))
+            .or_else(|| {
+                m.thumb_url
+                    .as_deref()
+                    .filter(|u| metadata_lookup::is_valid_cover_url(u))
+            })
+            .map(str::to_string);
         // Immediately preview thumbnail while high-res 1000x1000 cover art downloads in background
         if let Some(ref tb) = m.thumb_bytes {
             self.cover_tex = decode_cover_texture(ctx, "opensound_cover_preview", tb, 256);
@@ -495,7 +510,11 @@ pub enum ActiveModal {
 pub enum ModalAction {
     None,
     Close,
-    SaveTags { paths: Vec<PathBuf>, patch: TagPatch },
+    SaveTags {
+        paths: Vec<PathBuf>,
+        patch: TagPatch,
+        cover_url: Option<String>,
+    },
     GuessTagsAll { paths: Vec<PathBuf> },
     ApplyBulkRename { preview: Vec<RenamePreviewItem> },
     RecheckTools,
@@ -1934,6 +1953,7 @@ pub fn render_active_modal(
                                                 );
                                                 st.cover_bytes = Some(bytes);
                                                 st.cover_changed = true;
+                                                st.applied_cover_url = None;
                                             }
                                         }
                                     }
@@ -1944,6 +1964,7 @@ pub fn render_active_modal(
                                         st.cover_bytes = None;
                                         st.cover_tex = None;
                                         st.cover_changed = true;
+                                        st.applied_cover_url = None;
                                     }
                                     ui.add_space(8.0);
                                     let detect_lbl = if is_analyzing {
@@ -2073,6 +2094,7 @@ pub fn render_active_modal(
                                 action = ModalAction::SaveTags {
                                     paths: st.paths.clone(),
                                     patch: st.build_patch(),
+                                    cover_url: st.applied_cover_url.clone(),
                                 };
                                 *close_flag = true;
                             }

@@ -882,12 +882,12 @@ pub fn render_visualizer_and_meter(
             );
         }
 
-        // Right-Click Context Menu per Lane (Style, Move Up/Down, Add Below, Remove)
-        wf_resp.context_menu(|ui| {
+        // Right-Click Context Menu per Lane (GPU Liquid Glass: Style, Move Up/Down, Add Below, Remove)
+        theme::glass_context_menu(&wf_resp, |ui| {
             ui.set_min_width(236.0);
 
             // 1. Style (changes this specific lane's preset)
-            ui.menu_button("Style", |ui| {
+            theme::glass_submenu(ui, "Style", |ui| {
                 ui.set_min_width(210.0);
                 for &p in VisualizerPreset::ALL {
                     let selected = preset == p;
@@ -906,7 +906,7 @@ pub fn render_visualizer_and_meter(
 
             // 2. Stack Visualizers (Add / Move Up / Move Down / Remove)
             ui.add_enabled_ui(cfg.visualizer_stack.len() < 4, |ui| {
-                ui.menu_button("Add Visualizer Below +", |ui| {
+                theme::glass_submenu(ui, "Add Visualizer Below +", |ui| {
                     ui.set_min_width(210.0);
                     for &p in VisualizerPreset::ALL {
                         if ui.button(p.label()).clicked() {

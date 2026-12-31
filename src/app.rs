@@ -1653,16 +1653,29 @@ impl OpenSoundApp {
         }
     }
 
-    fn apply_tag_patch(&mut self, paths: &[PathBuf], patch: &tags::TagPatch) {
+    fn apply_tag_patch(
+        &mut self,
+        paths: &[PathBuf],
+        patch: &tags::TagPatch,
+        cover_url: Option<&str>,
+    ) {
         let suspended = self.audio.suspend_for_file_edit(paths);
         let mut ok_count = 0usize;
         let mut last_err = None;
+        let mut saved_artist = String::new();
+        let mut saved_title = String::new();
         for p in paths {
             match tags::write_tag_patch(p, patch) {
                 Ok(()) => {
                     ok_count += 1;
                     self.active_rpc_tags_cache = None;
                     let pr = tags::probe_file(p);
+                    if saved_title.is_empty() && !pr.tags.title.is_empty() {
+                        saved_title = pr.tags.title.clone();
+                    }
+                    if saved_artist.is_empty() && !pr.tags.artist.is_empty() {
+                        saved_artist = pr.tags.artist.clone();
+                    }
                     if let Some(tr) = self.tracks.iter_mut().find(|t| &t.path == p) {
                         tr.tags = pr.tags;
                         tr.probed = true;
@@ -1670,6 +1683,15 @@ impl OpenSoundApp {
                 }
                 Err(e) => last_err = Some(e),
             }
+        }
+        if ok_count > 0 {
+            self.discord_rpc.remember_cover_url(
+                paths,
+                &saved_artist,
+                &saved_title,
+                cover_url,
+                patch.cover_art.is_some(),
+            );
         }
         if let Some((p, pos, was_playing)) = suspended {
             self.audio.resume_after_file_edit(p, pos, was_playing);
@@ -1883,7 +1905,8 @@ impl eframe::App for OpenSoundApp {
         }
         let _ = self.smtc.drain_commands();
 
-        // 2. React to live Windows / NyanWM Dark <-> Light theme changes
+        // 2. React to live Windows / NyanWM Dark <-> Light theme changes AND guarantee
+        // egui's style + Liquid Glass context menu style always stay 100% synced with `self.theme`!
         if glass::take_setting_changed() {
             let next_theme = TahoeTheme::for_mode(self.cfg.theme_mode);
             if next_theme.dark != self.theme.dark {
@@ -1899,6 +1922,10 @@ impl eframe::App for OpenSoundApp {
                 }
             }
         }
+        if ctx.style().visuals.dark_mode != self.theme.dark {
+            self.theme.apply_to_egui(ctx);
+        }
+        theme::sync_glass_menu_style(ctx, &self.theme, self.cfg.liquid_glass, self.cfg.glass_opacity);
         self.refresh_wallpaper_if_needed();
         self.drain_probe_results();
         self.drain_bg_analyze_results();
@@ -2707,9 +2734,13 @@ impl eframe::App for OpenSoundApp {
             match act {
                 ModalAction::None => {}
                 ModalAction::Close => self.modal = ActiveModal::None,
-                ModalAction::SaveTags { paths, patch } => {
+                ModalAction::SaveTags {
+                    paths,
+                    patch,
+                    cover_url,
+                } => {
                     self.modal = ActiveModal::None;
-                    self.apply_tag_patch(&paths, &patch);
+                    self.apply_tag_patch(&paths, &patch, cover_url.as_deref());
                 }
                 ModalAction::GuessTagsAll { paths } => {
                     self.modal = ActiveModal::None;
@@ -2769,6 +2800,12 @@ impl eframe::App for OpenSoundApp {
                     if theme_dirty {
                         self.theme = TahoeTheme::for_mode(self.cfg.theme_mode);
                         self.theme.apply_to_egui(ctx);
+                        theme::sync_glass_menu_style(
+                            ctx,
+                            &self.theme,
+                            self.cfg.liquid_glass,
+                            self.cfg.glass_opacity,
+                        );
                         if self.hwnd_raw != 0 {
                             glass::apply_liquid_glass(
                                 self.hwnd_raw,
@@ -3125,7 +3162,7 @@ impl OpenSoundApp {
                                 self.focus_region = FocusRegion::Explorer;
                                 nav_dir = Some(p.clone());
                             }
-                            resp.context_menu(|ui| {
+                            theme::glass_context_menu(&resp, |ui| {
                                 if ui.button("Open in OpenExplorer").clicked() {
                                     open_in_oe = Some(p.clone());
                                     ui.close_menu();
@@ -3244,7 +3281,7 @@ impl OpenSoundApp {
                                     self.focus_region = FocusRegion::Explorer;
                                     nav_dir = Some(sub.path.clone());
                                 }
-                                resp.context_menu(|ui| {
+                                theme::glass_context_menu(&resp, |ui| {
                                     if ui.button("Pin to Libraries").clicked() {
                                         self.cfg.pin_folder(&sub.path);
                                         ui.close_menu();
@@ -4718,8 +4755,8 @@ impl OpenSoundApp {
             self.focus_region = FocusRegion::Playbar;
         }
         let cur_path_opt = snap.path.clone();
-        bg_resp.context_menu(|ui| {
-            ui.set_min_width(220.0);
+        theme::glass_context_menu(&bg_resp, |ui| {
+            ui.set_min_width(210.0);
             ui.label(
                 RichText::new("Layout")
                     .size(11.0)
@@ -4740,7 +4777,7 @@ impl OpenSoundApp {
                 }
             }
             ui.separator();
-            if ui.button("Lookup Cover / Edit Tags  Ctrl+T").clicked() {
+            if ui.button("Lookup Cover / Edit Tags").clicked() {
                 open_tags = true;
                 ui.close_menu();
             }
@@ -4819,9 +4856,9 @@ impl OpenSoundApp {
         if art_resp.clicked() {
             open_tags = true;
         }
-        art_resp.context_menu(|ui| {
-            ui.set_min_width(210.0);
-            if ui.button("Lookup Cover / Edit Tags  Ctrl+T").clicked() {
+        theme::glass_context_menu(&art_resp, |ui| {
+            ui.set_min_width(200.0);
+            if ui.button("Lookup Cover / Edit Tags").clicked() {
                 open_tags = true;
                 ui.close_menu();
             }
@@ -5169,7 +5206,7 @@ impl OpenSoundApp {
         if bg_resp.clicked() {
             self.focus_region = FocusRegion::Playbar;
         }
-        bg_resp.context_menu(|ui| {
+        theme::glass_context_menu(&bg_resp, |ui| {
             ui.set_min_width(220.0);
             ui.label(
                 RichText::new("Visualizer Position")
@@ -5975,7 +6012,7 @@ impl OpenSoundApp {
                                     }
                                 }
                             }
-                            resp.context_menu(|ui| {
+                            theme::glass_context_menu(&resp, |ui| {
                                 if !self.selected_folders.contains(&sd_path) {
                                     self.selected.clear();
                                     self.selected_folders.clear();
@@ -5991,29 +6028,20 @@ impl OpenSoundApp {
                                     ui.close_menu();
                                 }
                                 ui.separator();
-                                if ui
-                                    .button(format!("{}  Ctrl+C", format_count_label("Copy", cnt)))
-                                    .clicked()
-                                {
+                                if ui.button(format_count_label("Copy", cnt)).clicked() {
                                     ctx_copy_cut = Some(false);
                                     ui.close_menu();
                                 }
-                                if ui
-                                    .button(format!("{}  Ctrl+X", format_count_label("Cut", cnt)))
-                                    .clicked()
-                                {
+                                if ui.button(format_count_label("Cut", cnt)).clicked() {
                                     ctx_copy_cut = Some(true);
                                     ui.close_menu();
                                 }
-                                if ui.button("Copy Path  Ctrl+Shift+C").clicked() {
+                                if ui.button("Copy Path").clicked() {
                                     ctx_copy_paths = true;
                                     ui.close_menu();
                                 }
                                 ui.separator();
-                                if ui
-                                    .button(format!("{}  F2", format_count_label("Rename", cnt)))
-                                    .clicked()
-                                {
+                                if ui.button(format_count_label("Rename", cnt)).clicked() {
                                     trigger_inline_ren = true;
                                     ui.close_menu();
                                 }
@@ -6666,8 +6694,8 @@ impl OpenSoundApp {
                                 }
                             }
 
-                            // Track Context Menu — ZERO `(1)` suffix; keeps `"Detect BPM & Key"`!
-                            resp.context_menu(|ui| {
+                            // Track Context Menu — GPU Liquid Glass, zero shortcut clutter, zero `(1)` suffix!
+                            theme::glass_context_menu(&resp, |ui| {
                                 if !self.selected.contains(&idx) {
                                     self.selected.clear();
                                     self.selected_folders.clear();
@@ -6683,32 +6711,20 @@ impl OpenSoundApp {
                                     ui.close_menu();
                                 }
                                 ui.separator();
-                                if ui
-                                    .button(format!("{}  Ctrl+C", format_count_label("Copy", all_cnt)))
-                                    .clicked()
-                                {
+                                if ui.button(format_count_label("Copy", all_cnt)).clicked() {
                                     ctx_copy_cut = Some(false);
                                     ui.close_menu();
                                 }
-                                if ui
-                                    .button(format!("{}  Ctrl+X", format_count_label("Cut", all_cnt)))
-                                    .clicked()
-                                {
+                                if ui.button(format_count_label("Cut", all_cnt)).clicked() {
                                     ctx_copy_cut = Some(true);
                                     ui.close_menu();
                                 }
-                                if ui.button("Copy Path  Ctrl+Shift+C").clicked() {
+                                if ui.button("Copy Path").clicked() {
                                     ctx_copy_paths = true;
                                     ui.close_menu();
                                 }
                                 ui.separator();
-                                if ui
-                                    .button(format!(
-                                        "{}  Ctrl+T",
-                                        format_count_label("Edit Tags", sel_cnt)
-                                    ))
-                                    .clicked()
-                                {
+                                if ui.button(format_count_label("Edit Tags", sel_cnt)).clicked() {
                                     open_tags = true;
                                     ui.close_menu();
                                 }
@@ -6719,28 +6735,20 @@ impl OpenSoundApp {
                                     detect_bpm_paths = Some(sel_vec.clone());
                                     ui.close_menu();
                                 }
-                                if ui
-                                    .button(format!(
-                                        "{}  F2",
-                                        format_count_label("Rename", all_cnt)
-                                    ))
-                                    .clicked()
-                                {
+                                if ui.button(format_count_label("Rename", all_cnt)).clicked() {
                                     trigger_inline_ren = true;
                                     ui.close_menu();
                                 }
                                 if ui
-                                    .button(format!(
-                                        "{}  Ctrl+Shift+R",
-                                        format_count_label("Pattern Batch Rename…", sel_cnt)
-                                    ))
+                                    .button(format_count_label("Pattern Batch Rename…", sel_cnt))
                                     .clicked()
                                 {
                                     open_ren = true;
                                     ui.close_menu();
                                 }
                                 ui.separator();
-                                ui.menu_button(
+                                theme::glass_submenu(
+                                    ui,
                                     format_count_label("Convert / Export", sel_cnt),
                                     |ui| {
                                         for (lbl, fmt) in [
@@ -6756,7 +6764,7 @@ impl OpenSoundApp {
                                             }
                                         }
                                         ui.separator();
-                                        if ui.button("Open in Converter…  Ctrl+E").clicked() {
+                                        if ui.button("Open in Converter…").clicked() {
                                             open_converter_with = Some(sel_vec.clone());
                                             ui.close_menu();
                                         }
