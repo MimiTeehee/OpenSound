@@ -348,6 +348,66 @@ pub fn paint_squircle_filled(p: &Painter, rect: Rect, radius: f32, fill: Color32
     }
 }
 
+/// Paints a texture clipped cleanly to an Apple HIG continuous-curvature squircle
+/// with center-crop (`aspect-fill`) UV mapping so rectangular covers never stretch.
+pub fn paint_squircle_image(
+    p: &Painter,
+    rect: Rect,
+    radius: f32,
+    tex: &egui::TextureHandle,
+    tint: Color32,
+) {
+    if !rect.is_positive() {
+        return;
+    }
+    let pts = squircle_points(rect, radius);
+    if pts.len() < 3 {
+        return;
+    }
+    let tex_sz = tex.size_vec2();
+    let tex_aspect = if tex_sz.y > 0.0 {
+        tex_sz.x / tex_sz.y
+    } else {
+        1.0
+    };
+    let rect_aspect = rect.width() / rect.height().max(1.0);
+    let (u0, u1, v0, v1) = if tex_aspect > rect_aspect {
+        let keep = (rect_aspect / tex_aspect).clamp(0.05, 1.0);
+        let pad = (1.0 - keep) * 0.5;
+        (pad, 1.0 - pad, 0.0, 1.0)
+    } else if tex_aspect < rect_aspect {
+        let keep = (tex_aspect / rect_aspect).clamp(0.05, 1.0);
+        let pad = (1.0 - keep) * 0.5;
+        (0.0, 1.0, pad, 1.0 - pad)
+    } else {
+        (0.0, 1.0, 0.0, 1.0)
+    };
+
+    let mut mesh = egui::Mesh::with_texture(tex.id());
+    let inv_w = 1.0 / rect.width().max(1.0);
+    let inv_h = 1.0 / rect.height().max(1.0);
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: rect.center(),
+        uv: Pos2::new((u0 + u1) * 0.5, (v0 + v1) * 0.5),
+        color: tint,
+    });
+    for &pt in &pts {
+        let nx = ((pt.x - rect.left()) * inv_w).clamp(0.0, 1.0);
+        let ny = ((pt.y - rect.top()) * inv_h).clamp(0.0, 1.0);
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: pt,
+            uv: Pos2::new(u0 + nx * (u1 - u0), v0 + ny * (v1 - v0)),
+            color: tint,
+        });
+    }
+    let n = pts.len() as u32;
+    for i in 0..n {
+        let next = if i + 1 < n { i + 1 } else { 0 };
+        mesh.add_triangle(0, 1 + i, 1 + next);
+    }
+    p.add(Shape::mesh(mesh));
+}
+
 pub fn paint_squircle_stroke(p: &Painter, rect: Rect, radius: f32, stroke: Stroke) {
     if stroke.width <= 0.0 || stroke.color == Color32::TRANSPARENT || !rect.is_positive() {
         return;
@@ -927,12 +987,63 @@ pub fn draw_vector_speaker_glyph(
     }
 }
 
+/// Pure smooth linear fill width for the Tahoe volume pill (`0.0..=track_width`),
+/// strictly monotone all the way down to `0%` with zero floor stall below `20%`.
+#[inline]
+pub fn volume_pill_fill_width(track_width: f32, eff_frac: f32) -> f32 {
+    let w = track_width.max(0.0);
+    (w * eff_frac.clamp(0.0, 1.0)).clamp(0.0, w)
+}
+
+/// Paints the exact capsule-clipped smooth lens fill inside the left semicircle of `rect`
+/// when `0.5 < fill_w < rect.height()`, seamlessly matching the full capsule at `fill_w == h`
+/// with zero corner poke-out and zero visual jump.
+fn paint_volume_pill_crescent(
+    p: &Painter,
+    rect: Rect,
+    fill_w: f32,
+    fill_col: Color32,
+    border_col: Option<Color32>,
+) {
+    let h = rect.height();
+    let r = h * 0.5;
+    let cy = rect.center().y;
+    let c1_x = rect.left() + r;
+    let c2_x = rect.left() + fill_w - r;
+    let d = (r - fill_w * 0.5).clamp(0.0, r - 1e-4);
+    let alpha = (d / r).clamp(0.0, 1.0).acos();
+    if !alpha.is_finite() || alpha <= 1e-4 {
+        return;
+    }
+
+    const SEGS: usize = 14;
+    let mut pts = Vec::with_capacity(SEGS * 2 + 2);
+    // Right arc (facing right, top seam -> rightmost -> bottom seam)
+    for i in 0..=SEGS {
+        let t = i as f32 / SEGS as f32;
+        let theta = -alpha + t * (alpha * 2.0);
+        pts.push(Pos2::new(c2_x + r * theta.cos(), cy + r * theta.sin()));
+    }
+    // Left arc (facing left, bottom seam -> leftmost -> top seam, skipping shared seams)
+    for i in 1..SEGS {
+        let t = i as f32 / SEGS as f32;
+        let theta = std::f32::consts::PI - alpha + t * (alpha * 2.0);
+        pts.push(Pos2::new(c1_x + r * theta.cos(), cy + r * theta.sin()));
+    }
+    if pts.len() >= 3 {
+        p.add(Shape::convex_polygon(pts.clone(), fill_col, Stroke::NONE));
+        if let Some(bcol) = border_col {
+            p.add(Shape::closed_line(pts, Stroke::new(0.85, bcol)));
+        }
+    }
+}
+
 /// Authentic macOS Tahoe thick capsule pill volume slider matching YASB `MacVolume.qml`:
 /// - `24px` height, full capsule radius (`h / 2`), subtle rounded control track + 1px hairline border.
-/// - Thick pure-white filled capsule bar from left: `width = max(h, track_w * frac)`,
-///   `rgba(255,255,255,0.92)` in Dark mode, `#FFFFFF` + `1px rgba(0,0,0,0.10)` border in Light mode.
+/// - Linear pure-white filled capsule bar from left: `width = track_w * frac`, seamlessly tapering
+///   as a capsule-clipped lens below `h` all the way down from `20% → 1% → 0%`.
 /// - Crisp bold filled vector macOS speaker glyph inside the `24px` left cap (0/1/2/3 dynamic waves or slash;
-///   click cap to toggle mute; drag or click anywhere on track to slide smoothly; mousewheel steps ±5%).
+///   click cap to toggle mute; drag anywhere down to `0%` or click track to slide smoothly; mousewheel steps ±5%).
 pub fn draw_tahoe_volume_pill(
     ui: &mut egui::Ui,
     id: egui::Id,
@@ -1013,10 +1124,11 @@ pub fn draw_tahoe_volume_pill(
     } else {
         (*volume).clamp(0.0, 1.0)
     };
-    let has_fill = eff_frac > 0.004;
-    let rad = CornerRadius::same((h * 0.5).ceil() as u8);
+    let fill_w = volume_pill_fill_width(rect.width(), eff_frac);
+    let rad = CornerRadius::same((h * 0.5).floor() as u8);
+    let inset_rad = CornerRadius::same(((h - 1.0) * 0.5).floor() as u8);
 
-    // 1. Track pill background (`controlColor` + 1px hairline border)
+    // 1. Track pill background (`controlColor` + 1px hairline border using StrokeKind::Middle)
     let (track_bg, track_border) = if t.dark {
         (
             Color32::from_rgba_unmultiplied(255, 255, 255, 24),
@@ -1029,12 +1141,15 @@ pub fn draw_tahoe_volume_pill(
         )
     };
     ui.painter().rect_filled(rect, rad, track_bg);
-    ui.painter()
-        .rect_stroke(rect, rad, Stroke::new(1.0, track_border), StrokeKind::Inside);
+    ui.painter().rect_stroke(
+        rect.shrink(0.5),
+        inset_rad,
+        Stroke::new(1.0, track_border),
+        StrokeKind::Middle,
+    );
 
-    // 2. Thick pure-white filled capsule bar from left (`width = max(h, track_w * frac)`)
-    if has_fill {
-        let fill_w = (rect.width() * eff_frac).max(h).min(rect.width());
+    // 2. Smooth linear pure-white filled capsule bar from left (0%..=100%, zero floor stall!)
+    if fill_w >= h {
         let fill_r = Rect::from_min_size(rect.min, Vec2::new(fill_w, h));
         if t.dark {
             ui.painter()
@@ -1042,17 +1157,32 @@ pub fn draw_tahoe_volume_pill(
         } else {
             ui.painter().rect_filled(fill_r, rad, Color32::WHITE);
             ui.painter().rect_stroke(
-                fill_r,
-                rad,
+                fill_r.shrink(0.5),
+                inset_rad,
                 Stroke::new(1.0, Color32::from_black_alpha(28)),
-                StrokeKind::Inside,
+                StrokeKind::Middle,
             );
         }
+    } else if fill_w > 0.5 {
+        let fill_col = if t.dark {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 238)
+        } else {
+            Color32::WHITE
+        };
+        let border_col = if t.dark {
+            None
+        } else {
+            Some(Color32::from_black_alpha(28))
+        };
+        paint_volume_pill_crescent(ui.painter(), rect, fill_w, fill_col, border_col);
     }
 
-    // 3. Crisp filled vector macOS speaker glyph optically centered inside the left 24px cap
-    let icon_col = if has_fill {
+    // 3. Crisp filled vector macOS speaker glyph dynamically tinted for contrast at every 0%..=100%
+    let fill_covers_speaker = fill_w >= h * 0.52;
+    let icon_col = if fill_covers_speaker {
         Color32::from_rgba_unmultiplied(20, 20, 24, 210) // rgba(20, 20, 24, 0.82)
+    } else if t.dark {
+        t.text.gamma_multiply(0.85)
     } else {
         t.secondary
     };
@@ -1585,5 +1715,31 @@ mod tests {
             let th = safe_scrollbar_thumb_h(100.0, 2000.0, track_h);
             assert!(th.is_finite() && th >= 1.0 && th <= track_h.max(1.0));
         }
+    }
+
+    #[test]
+    fn volume_pill_linear_fill_width_is_strictly_monotone_below_20_percent() {
+        let w = 120.0f32;
+        assert!((volume_pill_fill_width(w, 0.0) - 0.0).abs() < 1e-6);
+        assert!((volume_pill_fill_width(w, 0.10) - 12.0).abs() < 1e-5);
+        assert!((volume_pill_fill_width(w, 0.50) - 60.0).abs() < 1e-5);
+        assert!((volume_pill_fill_width(w, 1.00) - 120.0).abs() < 1e-5);
+
+        // Strictly monotone across low percentages 0% -> 1% -> 5% -> 10% -> 15% -> 20% -> 25%
+        let fracs = [0.0, 0.01, 0.05, 0.10, 0.15, 0.20, 0.25, 0.50, 1.0];
+        for pair in fracs.windows(2) {
+            let a = volume_pill_fill_width(w, pair[0]);
+            let b = volume_pill_fill_width(w, pair[1]);
+            assert!(
+                b > a,
+                "volume fill width must strictly increase: frac {} ({a}) -> frac {} ({b})",
+                pair[0],
+                pair[1]
+            );
+        }
+
+        // Clamping out-of-range inputs
+        assert_eq!(volume_pill_fill_width(w, -0.5), 0.0);
+        assert_eq!(volume_pill_fill_width(w, 1.8), w);
     }
 }

@@ -28,23 +28,39 @@ use std::collections::VecDeque;
 pub const SPECTROGRAM_COLS: usize = 96;
 pub const DIGITAL_BARS_COUNT: usize = 32;
 pub const PEAK_HISTORY_COLS: usize = 160;
-pub const STACK_GAP: f32 = 5.0;
 const VECTORSCOPE_TRAIL_FRAMES: usize = 4;
 
-/// Height of a single visualizer slot for a vertical stack of `count` (`1..=4`) slots.
+/// Height of a single visualizer lane inside the unified multi-lane card (`1..=4` lanes).
 pub fn stack_slot_height(count: usize) -> f32 {
     match count.clamp(1, 4) {
         1 => 118.0,
-        2 => 86.0,
-        3 => 70.0,
-        _ => 60.0,
+        2 => 88.0,
+        3 => 72.0,
+        _ => 62.0,
     }
 }
 
-/// Total vertical height (slots + inter-slot gaps) for a stack of `count` (`1..=4`) visualizers.
+/// Total vertical height of the unified multi-lane visualizer card (`1..=4` lanes, no gaps).
 pub fn stack_total_height(count: usize) -> f32 {
     let c = count.clamp(1, 4);
-    c as f32 * stack_slot_height(c) + (c - 1) as f32 * STACK_GAP
+    c as f32 * stack_slot_height(c)
+}
+
+#[inline]
+fn lane_micro_label(preset: VisualizerPreset) -> &'static str {
+    match preset {
+        VisualizerPreset::LiveSpectrum => "Spectrum + Wave",
+        VisualizerPreset::DigitalBars => "Digital Bars",
+        VisualizerPreset::LiveOscilloscope => "Oscilloscope",
+        VisualizerPreset::StereoVectorscope => "Vectorscope",
+        VisualizerPreset::Spectrogram => "Spectrogram",
+        VisualizerPreset::PeakHistory => "Peak History",
+        VisualizerPreset::StereoBalance => "Stereo Balance",
+        VisualizerPreset::ResonicClassic => "Waveform",
+        VisualizerPreset::SoundCloudMirror => "Mirror Bars",
+        VisualizerPreset::NeonGlow => "Neon Glow",
+        VisualizerPreset::MinimalRibbon => "Minimal Ribbon",
+    }
 }
 
 /// One column in the scrolling 60fps stereo Peak + RMS loudness history buffer.
@@ -515,56 +531,107 @@ pub fn render_visualizer_and_meter(
     } else {
         Color32::from_black_alpha(18)
     };
-    let corner_r = if slot_count >= 3 { 9.0 } else { 11.0 };
+    let lane_divider_col = if t.dark {
+        Color32::from_white_alpha(20)
+    } else {
+        Color32::from_black_alpha(20)
+    };
+    let corner_r = 11.0;
 
-    // 1. Render each stacked visualizer slot vertically
+    // 1. Paint ONE single unified Apple continuous squircle card wrapping ALL stacked lanes
+    let any_scope_tint = t.dark
+        && slots.iter().any(|&p| {
+            matches!(
+                p,
+                VisualizerPreset::LiveOscilloscope
+                    | VisualizerPreset::StereoVectorscope
+                    | VisualizerPreset::Spectrogram
+                    | VisualizerPreset::PeakHistory
+                    | VisualizerPreset::StereoBalance
+            )
+        });
+    let card_bg = if any_scope_tint {
+        blend_color(t.waveform_bg, played_col, 0.035)
+    } else {
+        t.waveform_bg
+    };
+    theme::paint_squircle_filled(ui.painter(), stack_r, corner_r, card_bg);
+    let border_col = if playbar_focused {
+        t.accent.gamma_multiply(0.65)
+    } else {
+        t.border.gamma_multiply(0.72)
+    };
+    theme::paint_squircle_stroke(
+        ui.painter(),
+        stack_r,
+        corner_r,
+        Stroke::new(if playbar_focused { 1.25 } else { 1.0 }, border_col),
+    );
+
+    let any_live_only = slots.iter().any(|&p| is_live_only_preset(p));
+    let stack_inner_x = Rect::from_min_max(
+        Pos2::new(stack_r.left() + 4.0, stack_r.top()),
+        Pos2::new(stack_r.right() - 4.0, stack_r.bottom()),
+    );
+    let play_x = stack_inner_x.left() + play_frac * stack_inner_x.width();
+    let mut hover_pos: Option<Pos2> = None;
+
+    // 2. Render each stacked visualizer lane seamlessly inside the unified card
     for (slot_idx, &preset) in slots.iter().enumerate() {
-        let slot_y = stack_r.top() + slot_idx as f32 * (slot_h + STACK_GAP);
-        let wf_r = Rect::from_min_size(Pos2::new(stack_r.left(), slot_y), Vec2::new(wf_w, slot_h));
-
-        let wf_bg = if matches!(
-            preset,
-            VisualizerPreset::LiveOscilloscope
-                | VisualizerPreset::StereoVectorscope
-                | VisualizerPreset::Spectrogram
-                | VisualizerPreset::PeakHistory
-                | VisualizerPreset::StereoBalance
-        ) && t.dark
-        {
-            blend_color(t.waveform_bg, played_col, 0.04)
+        let lane_top = stack_r.top() + slot_idx as f32 * slot_h;
+        let lane_bot = if slot_idx + 1 == slot_count {
+            stack_r.bottom()
         } else {
-            t.waveform_bg
+            lane_top + slot_h
         };
-        theme::paint_squircle_filled(ui.painter(), wf_r, corner_r, wf_bg);
-        let border_col = if playbar_focused {
-            t.accent.gamma_multiply(0.65)
-        } else {
-            t.border.gamma_multiply(0.72)
-        };
-        theme::paint_squircle_stroke(
-            ui.painter(),
-            wf_r,
-            corner_r,
-            Stroke::new(if playbar_focused { 1.25 } else { 1.0 }, border_col),
+        let lane_r = Rect::from_min_max(
+            Pos2::new(stack_r.left(), lane_top),
+            Pos2::new(stack_r.right(), lane_bot),
         );
 
+        // Delicate 1px horizontal internal divider hairline between stacked lanes
+        if slot_idx > 0 {
+            ui.painter().line_segment(
+                [
+                    Pos2::new(stack_r.left() + 6.0, lane_r.top()),
+                    Pos2::new(stack_r.right() - 6.0, lane_r.top()),
+                ],
+                Stroke::new(1.0, lane_divider_col),
+            );
+        }
+
         let wf_resp = ui.interact(
-            wf_r,
+            lane_r,
             Id::new(("os_waveform", slot_idx)),
             egui::Sense::click_and_drag(),
         );
+        if wf_resp.hovered() {
+            hover_pos = wf_resp.hover_pos();
+        }
         if wf_resp.clicked() || wf_resp.dragged_by(PointerButton::Primary) {
             out.interacted = true;
             if snap.duration_secs > 0.0 {
                 if let Some(pos) = wf_resp.interact_pointer_pos() {
-                    let frac = ((pos.x - wf_r.left()) / wf_r.width().max(1.0)).clamp(0.0, 1.0);
+                    let frac = ((pos.x - stack_inner_x.left()) / stack_inner_x.width().max(1.0))
+                        .clamp(0.0, 1.0);
                     out.seek_secs = Some(frac as f64 * snap.duration_secs);
                 }
             }
         }
 
-        let pad_y = if slot_count >= 3 { 4.0 } else { 6.0 };
-        let inner = wf_r.shrink2(Vec2::new(4.0, pad_y));
+        let pad_top = if slot_count >= 3 { 4.0 } else { 5.0 };
+        let pad_bot = if slot_idx + 1 == slot_count && any_live_only {
+            9.0
+        } else {
+            pad_top
+        };
+        let inner = Rect::from_min_max(
+            Pos2::new(lane_r.left() + 4.0, lane_r.top() + pad_top),
+            Pos2::new(
+                lane_r.right() - 4.0,
+                (lane_r.bottom() - pad_bot).max(lane_r.top() + pad_top + 8.0),
+            ),
+        );
         let mid_y = inner.center().y;
         let ch_h = inner.height() * 0.5;
         let l_center = inner.top() + ch_h * 0.5;
@@ -616,30 +683,35 @@ pub fn render_visualizer_and_meter(
             }
         }
 
-        // A-B Loop Region Shading
-        if let (Some(a), Some(b)) = (snap.loop_a, snap.loop_b) {
-            if snap.duration_secs > 0.0 && b > a {
-                let x0 = inner.left() + (a / snap.duration_secs) as f32 * inner.width();
-                let x1 = inner.left() + (b / snap.duration_secs) as f32 * inner.width();
-                let ab_r =
-                    Rect::from_min_max(Pos2::new(x0, inner.top()), Pos2::new(x1, inner.bottom()));
-                ui.painter()
-                    .rect_filled(ab_r, CornerRadius::same(4), played_col.gamma_multiply(0.14));
-                ui.painter().line_segment(
-                    [Pos2::new(x0, inner.top()), Pos2::new(x0, inner.bottom())],
-                    Stroke::new(1.5, played_col),
-                );
-                ui.painter().line_segment(
-                    [Pos2::new(x1, inner.top()), Pos2::new(x1, inner.bottom())],
-                    Stroke::new(1.5, played_col),
-                );
+        // A-B Loop Region Shading inside timeline lanes
+        if !is_live_only_preset(preset) {
+            if let (Some(a), Some(b)) = (snap.loop_a, snap.loop_b) {
+                if snap.duration_secs > 0.0 && b > a {
+                    let x0 = stack_inner_x.left()
+                        + (a / snap.duration_secs) as f32 * stack_inner_x.width();
+                    let x1 = stack_inner_x.left()
+                        + (b / snap.duration_secs) as f32 * stack_inner_x.width();
+                    let ab_r = Rect::from_min_max(
+                        Pos2::new(x0, lane_r.top() + 2.0),
+                        Pos2::new(x1, lane_r.bottom() - 2.0),
+                    );
+                    ui.painter()
+                        .rect_filled(ab_r, CornerRadius::ZERO, played_col.gamma_multiply(0.13));
+                    ui.painter().line_segment(
+                        [Pos2::new(x0, lane_r.top() + 2.0), Pos2::new(x0, lane_r.bottom() - 2.0)],
+                        Stroke::new(1.5, played_col),
+                    );
+                    ui.painter().line_segment(
+                        [Pos2::new(x1, lane_r.top() + 2.0), Pos2::new(x1, lane_r.bottom() - 2.0)],
+                        Stroke::new(1.5, played_col),
+                    );
+                }
             }
         }
 
-        let play_x = inner.left() + play_frac * inner.width();
-        let wf_painter = ui.painter().with_clip_rect(wf_r.shrink(2.0));
+        let wf_painter = ui.painter().with_clip_rect(lane_r.shrink2(Vec2::new(2.0, 1.0)));
 
-        // Active Visualizer Preset Rendering
+        // Active Visualizer Preset Rendering (NO per-lane duplicate scrub bars!)
         match preset {
             VisualizerPreset::DigitalBars => {
                 paint_vis_live_digital_bars(
@@ -650,7 +722,6 @@ pub fn render_visualizer_and_meter(
                     played_col,
                     t.dark,
                 );
-                paint_bottom_scrub_bar(&wf_painter, inner, play_frac, played_col, unplayed_col);
             }
             VisualizerPreset::LiveOscilloscope => {
                 paint_vis_live_oscilloscope(
@@ -663,7 +734,6 @@ pub fn render_visualizer_and_meter(
                     stereo_split,
                     t.dark,
                 );
-                paint_bottom_scrub_bar(&wf_painter, inner, play_frac, played_col, unplayed_col);
             }
             VisualizerPreset::StereoVectorscope => {
                 paint_vis_stereo_vectorscope(
@@ -673,7 +743,6 @@ pub fn render_visualizer_and_meter(
                     played_col,
                     t.dark,
                 );
-                paint_bottom_scrub_bar(&wf_painter, inner, play_frac, played_col, unplayed_col);
             }
             VisualizerPreset::Spectrogram => {
                 paint_vis_spectrogram(
@@ -684,7 +753,6 @@ pub fn render_visualizer_and_meter(
                     t.dark,
                     cfg.visualizer_color == VisualizerColorPreset::Monochrome,
                 );
-                paint_bottom_scrub_bar(&wf_painter, inner, play_frac, played_col, unplayed_col);
             }
             VisualizerPreset::PeakHistory => {
                 paint_vis_peak_history(
@@ -696,7 +764,6 @@ pub fn render_visualizer_and_meter(
                     stereo_split,
                     t.dark,
                 );
-                paint_bottom_scrub_bar(&wf_painter, inner, play_frac, played_col, unplayed_col);
             }
             VisualizerPreset::StereoBalance => {
                 paint_vis_stereo_balance(
@@ -706,7 +773,6 @@ pub fn render_visualizer_and_meter(
                     played_col,
                     t.dark,
                 );
-                paint_bottom_scrub_bar(&wf_painter, inner, play_frac, played_col, unplayed_col);
             }
             VisualizerPreset::LiveSpectrum => {
                 if let Some(wf) = wf_opt {
@@ -736,7 +802,7 @@ pub fn render_visualizer_and_meter(
                 );
                 if slot_idx == 0 && wf_opt.is_none() && !snap.playing {
                     wf_painter.text(
-                        wf_r.center(),
+                        lane_r.center(),
                         Align2::CENTER_CENTER,
                         "Select a track or drop audio files",
                         FontId::proportional(12.5),
@@ -805,7 +871,7 @@ pub fn render_visualizer_and_meter(
                     }
                 } else if slot_idx == 0 {
                     wf_painter.text(
-                        wf_r.center(),
+                        lane_r.center(),
                         Align2::CENTER_CENTER,
                         "Select a track or drop audio files",
                         FontId::proportional(12.5),
@@ -815,129 +881,22 @@ pub fn render_visualizer_and_meter(
             }
         }
 
-        // Hover seek preview hairline + timestamp
-        if wf_resp.hovered() && snap.duration_secs > 0.0 {
-            if let Some(pos) = wf_resp.hover_pos() {
-                let f = ((pos.x - inner.left()) / inner.width().max(1.0)).clamp(0.0, 1.0);
-                let ts = format_time(f as f64 * snap.duration_secs);
-                ui.painter().line_segment(
-                    [Pos2::new(pos.x, inner.top()), Pos2::new(pos.x, inner.bottom())],
-                    Stroke::new(1.0, t.text.gamma_multiply(0.32)),
-                );
-                let pill_x = (pos.x + 6.0).min((inner.right() - 160.0).max(inner.left()));
-                let pr = Rect::from_min_size(
-                    Pos2::new(pill_x, inner.top() + 3.0),
-                    Vec2::new(52.0, 18.0),
-                );
-                theme::paint_squircle_filled(
-                    ui.painter(),
-                    pr,
-                    5.0,
-                    t.surface.gamma_multiply(0.90),
-                );
-                ui.painter().text(
-                    pr.center(),
-                    Align2::CENTER_CENTER,
-                    ts,
-                    FontId::monospace(10.5),
-                    t.text,
-                );
-            }
+        // Subtle studio rack micro-label at top-left of each lane ONLY when stacked (n > 1)
+        if slot_count > 1 {
+            wf_painter.text(
+                Pos2::new(lane_r.left() + 8.0, lane_r.top() + 8.5),
+                Align2::LEFT_CENTER,
+                lane_micro_label(preset),
+                FontId::proportional(9.5),
+                t.secondary.gamma_multiply(0.65),
+            );
         }
 
-        // Playhead Needle + Translucent Pill (harmonized to visualizer color; pill on slot 0 only)
-        let live_only = is_live_only_preset(preset);
-        if snap.path.is_some() {
-            if !live_only {
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(play_x, wf_r.top() + 2.0),
-                        Pos2::new(play_x, wf_r.bottom() - 2.0),
-                    ],
-                    Stroke::new(1.8, head_col),
-                );
-            }
-            if slot_idx == 0 {
-                let tag_lbl = if !snap.playing {
-                    "Paused".to_string()
-                } else {
-                    format_time(snap.position_secs)
-                };
-                let tag_w = 54.0;
-                let tag_x = if play_x + tag_w + 6.0 < wf_r.right() {
-                    play_x + 4.0
-                } else {
-                    (play_x - tag_w - 4.0).max(wf_r.left() + 4.0)
-                };
-                let tag_y = if live_only {
-                    wf_r.bottom() - 25.0
-                } else {
-                    wf_r.bottom() - 22.0
-                };
-                let tag_r = Rect::from_min_size(Pos2::new(tag_x, tag_y), Vec2::new(tag_w, 18.0));
-                let pill_fill = if cfg.visualizer_color == VisualizerColorPreset::Monochrome {
-                    if t.dark {
-                        Color32::from_rgba_unmultiplied(245, 245, 248, 224)
-                    } else {
-                        Color32::from_rgba_unmultiplied(28, 28, 32, 224)
-                    }
-                } else {
-                    head_col.gamma_multiply(0.92)
-                };
-                ui.painter()
-                    .rect_filled(tag_r, CornerRadius::same(9), pill_fill);
-                let tag_fg = contrast_text_on(pill_fill);
-                ui.painter().text(
-                    tag_r.center(),
-                    Align2::CENTER_CENTER,
-                    tag_lbl,
-                    FontId::proportional(10.5),
-                    tag_fg,
-                );
-            }
-        }
-
-        // Translucent Glass Timestamp Badge INSIDE the Top-Right Corner of Slot 0
-        if slot_idx == 0 {
-            let clock = format!(
-                "{} / {}",
-                format_time(snap.position_secs),
-                format_time(snap.duration_secs)
-            );
-            let font = FontId::monospace(11.0);
-            let g = ui.painter().layout_no_wrap(clock.clone(), font.clone(), t.text);
-            let bw = (g.size().x + 16.0).min((wf_r.width() - 16.0).max(60.0));
-            let badge_r = Rect::from_min_size(
-                Pos2::new(wf_r.right() - bw - 6.0, wf_r.top() + 5.0),
-                Vec2::new(bw, 20.0),
-            );
-            let badge_bg = if t.dark {
-                Color32::from_rgba_unmultiplied(24, 24, 28, 178)
-            } else {
-                Color32::from_rgba_unmultiplied(255, 255, 255, 196)
-            };
-            let badge_rim = if t.dark {
-                Color32::from_white_alpha(32)
-            } else {
-                Color32::from_black_alpha(26)
-            };
-            ui.painter()
-                .rect_filled(badge_r, CornerRadius::same(10), badge_bg);
-            ui.painter().rect_stroke(
-                badge_r,
-                CornerRadius::same(10),
-                Stroke::new(0.8, badge_rim),
-                StrokeKind::Inside,
-            );
-            ui.painter()
-                .text(badge_r.center(), Align2::CENTER_CENTER, clock, font, t.text);
-        }
-
-        // Right-Click Context Menu on ANY Visualizer Slot in the Stack
+        // Right-Click Context Menu per Lane (Style, Move Up/Down, Add Below, Remove)
         wf_resp.context_menu(|ui| {
             ui.set_min_width(236.0);
 
-            // 1. Style (changes this specific slot's preset)
+            // 1. Style (changes this specific lane's preset)
             ui.menu_button("Style", |ui| {
                 ui.set_min_width(210.0);
                 for &p in VisualizerPreset::ALL {
@@ -1095,7 +1054,148 @@ pub fn render_visualizer_and_meter(
         });
     }
 
-    // 2. Right-Side Loudness & Phase Metering Panel (spans full vertical stack height!)
+    // 3. ONE Unified Playhead, Scrub Bar, Hover Preview, Paused Pill, & Timestamp Badge
+    if let Some(pos) = hover_pos {
+        if snap.duration_secs > 0.0 {
+            let f = ((pos.x - stack_inner_x.left()) / stack_inner_x.width().max(1.0))
+                .clamp(0.0, 1.0);
+            let ts = format_time(f as f64 * snap.duration_secs);
+            ui.painter().line_segment(
+                [
+                    Pos2::new(pos.x, stack_r.top() + 3.0),
+                    Pos2::new(pos.x, stack_r.bottom() - 3.0),
+                ],
+                Stroke::new(1.0, t.text.gamma_multiply(0.32)),
+            );
+            let pill_x = (pos.x + 6.0).min((stack_inner_x.right() - 160.0).max(stack_inner_x.left()));
+            let pr = Rect::from_min_size(
+                Pos2::new(pill_x, stack_r.top() + 6.0),
+                Vec2::new(52.0, 18.0),
+            );
+            theme::paint_squircle_filled(
+                ui.painter(),
+                pr,
+                5.0,
+                t.surface.gamma_multiply(0.92),
+            );
+            ui.painter().text(
+                pr.center(),
+                Align2::CENTER_CENTER,
+                ts,
+                FontId::monospace(10.5),
+                t.text,
+            );
+        }
+    }
+
+    if snap.path.is_some() {
+        // Continuous vertical playhead needle cleanly spanning timeline-based lanes
+        for (slot_idx, &preset) in slots.iter().enumerate() {
+            if !is_live_only_preset(preset) {
+                let y0 = if slot_idx == 0 {
+                    stack_r.top() + 2.0
+                } else {
+                    stack_r.top() + slot_idx as f32 * slot_h
+                };
+                let y1 = if slot_idx + 1 == slot_count {
+                    stack_r.bottom() - if any_live_only { 8.0 } else { 2.0 }
+                } else {
+                    stack_r.top() + (slot_idx + 1) as f32 * slot_h
+                };
+                ui.painter().line_segment(
+                    [Pos2::new(play_x, y0), Pos2::new(play_x, y1)],
+                    Stroke::new(1.8, head_col),
+                );
+            }
+        }
+
+        // ONE unified bottom scrub bar along the bottom edge when any non-timeline lane is active
+        if any_live_only {
+            paint_bottom_scrub_bar(
+                ui.painter(),
+                stack_r.shrink2(Vec2::new(8.0, 2.0)),
+                play_frac,
+                played_col,
+                unplayed_col,
+            );
+        }
+
+        // ONE single Paused / live-time pill at the bottom of the unified card
+        let tag_lbl = if !snap.playing {
+            "Paused".to_string()
+        } else {
+            format_time(snap.position_secs)
+        };
+        let tag_w = 54.0;
+        let tag_x = if play_x + tag_w + 6.0 < stack_r.right() {
+            play_x + 4.0
+        } else {
+            (play_x - tag_w - 4.0).max(stack_r.left() + 4.0)
+        };
+        let tag_y = if any_live_only {
+            stack_r.bottom() - 26.0
+        } else {
+            stack_r.bottom() - 22.0
+        };
+        let tag_r = Rect::from_min_size(Pos2::new(tag_x, tag_y), Vec2::new(tag_w, 18.0));
+        let pill_fill = if cfg.visualizer_color == VisualizerColorPreset::Monochrome {
+            if t.dark {
+                Color32::from_rgba_unmultiplied(245, 245, 248, 224)
+            } else {
+                Color32::from_rgba_unmultiplied(28, 28, 32, 224)
+            }
+        } else {
+            head_col.gamma_multiply(0.92)
+        };
+        ui.painter()
+            .rect_filled(tag_r, CornerRadius::same(9), pill_fill);
+        let tag_fg = contrast_text_on(pill_fill);
+        ui.painter().text(
+            tag_r.center(),
+            Align2::CENTER_CENTER,
+            tag_lbl,
+            FontId::proportional(10.5),
+            tag_fg,
+        );
+    }
+
+    // ONE Translucent Glass Timestamp Badge in the Top-Right Corner of the Unified Card
+    {
+        let clock = format!(
+            "{} / {}",
+            format_time(snap.position_secs),
+            format_time(snap.duration_secs)
+        );
+        let font = FontId::monospace(11.0);
+        let g = ui.painter().layout_no_wrap(clock.clone(), font.clone(), t.text);
+        let bw = (g.size().x + 16.0).min((stack_r.width() - 16.0).max(60.0));
+        let badge_r = Rect::from_min_size(
+            Pos2::new(stack_r.right() - bw - 6.0, stack_r.top() + 5.0),
+            Vec2::new(bw, 20.0),
+        );
+        let badge_bg = if t.dark {
+            Color32::from_rgba_unmultiplied(24, 24, 28, 178)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 196)
+        };
+        let badge_rim = if t.dark {
+            Color32::from_white_alpha(32)
+        } else {
+            Color32::from_black_alpha(26)
+        };
+        ui.painter()
+            .rect_filled(badge_r, CornerRadius::same(10), badge_bg);
+        ui.painter().rect_stroke(
+            badge_r.shrink(0.4),
+            CornerRadius::same(10),
+            Stroke::new(0.8, badge_rim),
+            StrokeKind::Middle,
+        );
+        ui.painter()
+            .text(badge_r.center(), Align2::CENTER_CENTER, clock, font, t.text);
+    }
+
+    // 4. Right-Side Loudness & Phase Metering Panel (spans full unified card height!)
     paint_meter_strip(
         ui.painter(),
         meter_r,
@@ -1365,7 +1465,7 @@ fn paint_vis_live_digital_bars(
     if area.height() >= 60.0 {
         let lbl_col = played_col.gamma_multiply(0.45);
         p.text(
-            Pos2::new(area.left() + 2.0, area.top() + 5.0),
+            Pos2::new(area.left() + 4.0, area.top() + 17.0),
             Align2::LEFT_CENTER,
             "40 Hz",
             FontId::monospace(8.5),
@@ -1886,7 +1986,7 @@ fn paint_vis_spectrogram(
 
     let lbl_col = played_col.gamma_multiply(0.55);
     p.text(
-        Pos2::new(area.left() + 5.0, area.top() + 7.0),
+        Pos2::new(area.left() + 5.0, area.top() + 18.0),
         Align2::LEFT_CENTER,
         "16 kHz",
         FontId::monospace(8.5),
@@ -2463,10 +2563,10 @@ fn paint_vis_live_spectrum(
         }
     }
 
-    if inner.height() >= 76.0 {
+    if inner.height() >= 90.0 {
         let lbl_col = played_col.gamma_multiply(0.48);
         p.text(
-            Pos2::new(inner.left() + 5.0, inner.top() + 7.0),
+            Pos2::new(inner.left() + 5.0, inner.top() + 18.0),
             Align2::LEFT_CENTER,
             "40 Hz",
             FontId::monospace(9.0),
@@ -2490,10 +2590,10 @@ mod tests {
     fn stack_heights_match_layout_spec() {
         assert!((stack_total_height(0) - 118.0).abs() < 1e-4);
         assert!((stack_total_height(1) - 118.0).abs() < 1e-4);
-        assert!((stack_total_height(2) - 177.0).abs() < 1e-4);
-        assert!((stack_total_height(3) - 220.0).abs() < 1e-4);
-        assert!((stack_total_height(4) - 255.0).abs() < 1e-4);
-        assert!((stack_total_height(9) - 255.0).abs() < 1e-4);
+        assert!((stack_total_height(2) - 176.0).abs() < 1e-4);
+        assert!((stack_total_height(3) - 216.0).abs() < 1e-4);
+        assert!((stack_total_height(4) - 248.0).abs() < 1e-4);
+        assert!((stack_total_height(9) - 248.0).abs() < 1e-4);
     }
 
     #[test]

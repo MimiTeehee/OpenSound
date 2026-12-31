@@ -196,6 +196,7 @@ impl VisualizerPreset {
 pub enum VisualizerPosition {
     Top,
     Bottom,
+    Showcase,
     Hidden,
 }
 
@@ -206,12 +207,13 @@ impl Default for VisualizerPosition {
 }
 
 impl VisualizerPosition {
-    pub const ALL: &'static [Self] = &[Self::Top, Self::Bottom, Self::Hidden];
+    pub const ALL: &'static [Self] = &[Self::Top, Self::Bottom, Self::Showcase, Self::Hidden];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Top => "Top",
             Self::Bottom => "Bottom",
+            Self::Showcase => "Big Cover",
             Self::Hidden => "Compact Playbar",
         }
     }
@@ -220,6 +222,7 @@ impl VisualizerPosition {
         match self {
             Self::Top => "Top",
             Self::Bottom => "Bottom",
+            Self::Showcase => "Cover",
             Self::Hidden => "Compact",
         }
     }
@@ -227,7 +230,8 @@ impl VisualizerPosition {
     pub fn next(self) -> Self {
         match self {
             Self::Top => Self::Bottom,
-            Self::Bottom => Self::Hidden,
+            Self::Bottom => Self::Showcase,
+            Self::Showcase => Self::Hidden,
             Self::Hidden => Self::Top,
         }
     }
@@ -316,6 +320,7 @@ pub struct AppConfig {
     pub muted: bool,
     pub auto_advance: bool,
     pub loop_track: bool,
+    pub shuffle: bool,
     pub mono: bool,
     pub show_ab_loop_button: bool,
     pub show_mono_button: bool,
@@ -373,6 +378,7 @@ impl Default for AppConfig {
             muted: false,
             auto_advance: true,
             loop_track: false,
+            shuffle: false,
             mono: false,
             show_ab_loop_button: false,
             show_mono_button: false,
@@ -527,6 +533,7 @@ mod tests {
         assert_eq!(cfg.visualizer_position, VisualizerPosition::Top);
         assert!(!cfg.show_ab_loop_button);
         assert!(!cfg.show_mono_button);
+        assert!(!cfg.shuffle);
         assert!((cfg.content_zoom - 1.0).abs() < 1e-6);
         assert!(cfg.loudness_meter_strip);
         assert!(!cfg.close_to_tray);
@@ -559,6 +566,7 @@ mod tests {
         assert_eq!(cfg.visualizer_position, VisualizerPosition::Top);
         assert!(!cfg.show_ab_loop_button);
         assert!(!cfg.show_mono_button);
+        assert!(!cfg.shuffle);
         assert!((cfg.content_zoom - 1.0).abs() < 1e-6);
         assert!(cfg.visualizer_stereo_split);
         assert!(!cfg.loudness_meter_strip);
@@ -646,5 +654,38 @@ mod tests {
             let _ = swatch.swatch_rgb(true, [10, 132, 255], [1, 2, 3]);
             let _ = swatch.swatch_rgb(false, [0, 122, 255], [1, 2, 3]);
         }
+    }
+
+    #[test]
+    fn visualizer_position_showcase_serialization_and_cycling() {
+        assert_eq!(
+            VisualizerPosition::ALL,
+            &[
+                VisualizerPosition::Top,
+                VisualizerPosition::Bottom,
+                VisualizerPosition::Showcase,
+                VisualizerPosition::Hidden,
+            ]
+        );
+        assert_eq!(VisualizerPosition::Showcase.short_label(), "Cover");
+        assert_eq!(VisualizerPosition::Showcase.label(), "Big Cover");
+
+        let mut pos = VisualizerPosition::Top;
+        pos = pos.next();
+        assert_eq!(pos, VisualizerPosition::Bottom);
+        pos = pos.next();
+        assert_eq!(pos, VisualizerPosition::Showcase);
+        pos = pos.next();
+        assert_eq!(pos, VisualizerPosition::Hidden);
+        pos = pos.next();
+        assert_eq!(pos, VisualizerPosition::Top);
+
+        let mut cfg = AppConfig::default();
+        cfg.visualizer_position = VisualizerPosition::Showcase;
+        cfg.shuffle = true;
+        let json = serde_json::to_string(&cfg).expect("serialize showcase config");
+        let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize showcase config");
+        assert_eq!(parsed.visualizer_position, VisualizerPosition::Showcase);
+        assert!(parsed.shuffle);
     }
 }

@@ -2524,6 +2524,15 @@ pub fn render_active_modal(
                                     ui.add_space(8.0);
                                     ui.horizontal(|ui| {
                                         ui.set_height(26.0);
+                                        settings_label(ui, 165.0, "Shuffle", t);
+                                        if theme::draw_pill_toggle(ui, Id::new("set_shuffle"), &mut cfg.shuffle, t.accent, t.foreground).changed() {
+                                            audio_dirty = true;
+                                            cfg_dirty = true;
+                                        }
+                                    });
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(26.0);
                                         settings_label(ui, 165.0, "Hide Video Files", t);
                                         if theme::draw_pill_toggle(ui, Id::new("set_hidevid"), &mut cfg.hide_video_files, t.accent, t.foreground).changed() {
                                             reload_dir = true;

@@ -13,7 +13,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use symphonia::core::audio::{AudioBufferRef, Signal};
 use symphonia::core::codecs::{CodecParameters, DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
@@ -353,6 +353,154 @@ struct RingQueue {
     generation: u64,
 }
 
+fn xorshift64(state: &mut u64) -> u64 {
+    let mut x = if *state == 0 {
+        0x9E37_79B9_7F4A_7C15
+    } else {
+        *state
+    };
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
+}
+
+fn fresh_shuffle_seed() -> u64 {
+    static NONCE: AtomicU64 = AtomicU64::new(1);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x517C_C1B7_2722_0A95);
+    let n = NONCE.fetch_add(1, Ordering::Relaxed);
+    let mut s = nanos ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    xorshift64(&mut s)
+}
+
+/// Non-repeating Fisher-Yates shuffle queue with pinned current track at slot 0
+/// and repeat-free reshuffling on wrap-around.
+#[derive(Debug, Clone)]
+pub struct ShuffleQueue {
+    pub order: Vec<usize>,
+    pub cursor: usize,
+    rng: u64,
+}
+
+impl ShuffleQueue {
+    pub fn new() -> Self {
+        Self::with_seed(fresh_shuffle_seed())
+    }
+
+    pub fn with_seed(seed: u64) -> Self {
+        Self {
+            order: Vec::new(),
+            cursor: usize::MAX,
+            rng: if seed == 0 {
+                0x9E37_79B9_7F4A_7C15
+            } else {
+                seed
+            },
+        }
+    }
+
+    fn fisher_yates(&mut self, len: usize) {
+        self.order.clear();
+        self.order.extend(0..len);
+        if len <= 1 {
+            return;
+        }
+        for i in (1..len).rev() {
+            let j = (xorshift64(&mut self.rng) as usize) % (i + 1);
+            self.order.swap(i, j);
+        }
+    }
+
+    /// Rebuilds a full permutation of `0..len`, pinning `current_track` at slot `0`
+    /// so advancing next never immediately repeats the currently playing song.
+    pub fn rebuild(&mut self, len: usize, current_track: Option<usize>) {
+        if len == 0 {
+            self.order.clear();
+            self.cursor = usize::MAX;
+            return;
+        }
+        self.fisher_yates(len);
+        if let Some(cur) = current_track.filter(|&c| c < len) {
+            if let Some(pos) = self.order.iter().position(|&v| v == cur) {
+                self.order.swap(0, pos);
+            }
+            self.cursor = 0;
+        } else {
+            self.cursor = usize::MAX;
+        }
+    }
+
+    /// Moves cursor to `track_idx` within the existing permutation without reshuffling.
+    pub fn sync_to_track(&mut self, len: usize, track_idx: usize) {
+        if len == 0 || track_idx >= len {
+            return;
+        }
+        if self.order.len() != len {
+            self.rebuild(len, Some(track_idx));
+            return;
+        }
+        if let Some(pos) = self.order.iter().position(|&v| v == track_idx) {
+            self.cursor = pos;
+        } else {
+            self.rebuild(len, Some(track_idx));
+        }
+    }
+
+    /// Steps forward (`step_back == false`) or backward (`step_back == true`) through
+    /// the shuffled queue, reshuffling cleanly on forward wrap-around without repeating
+    /// the just-finished track.
+    pub fn step(&mut self, len: usize, cur_track: Option<usize>, step_back: bool) -> Option<usize> {
+        if len == 0 {
+            self.order.clear();
+            self.cursor = usize::MAX;
+            return None;
+        }
+        if len == 1 {
+            self.order.clear();
+            self.order.push(0);
+            self.cursor = 0;
+            return Some(0);
+        }
+        if self.order.len() != len {
+            self.rebuild(len, cur_track);
+        } else if let Some(cur) = cur_track.filter(|&c| c < len) {
+            if self.cursor >= len || self.order[self.cursor] != cur {
+                self.sync_to_track(len, cur);
+            }
+        }
+
+        if self.cursor >= len {
+            self.cursor = if step_back { len - 1 } else { 0 };
+            return Some(self.order[self.cursor]);
+        }
+
+        if step_back {
+            if self.cursor > 0 {
+                self.cursor -= 1;
+            } else {
+                self.cursor = len - 1;
+            }
+            Some(self.order[self.cursor])
+        } else if self.cursor + 1 < len {
+            self.cursor += 1;
+            Some(self.order[self.cursor])
+        } else {
+            let last_played = self.order[self.cursor];
+            self.fisher_yates(len);
+            if self.order[0] == last_played {
+                let swap_idx = 1 + (xorshift64(&mut self.rng) as usize) % (len - 1);
+                self.order.swap(0, swap_idx);
+            }
+            self.cursor = 0;
+            Some(self.order[0])
+        }
+    }
+}
+
 struct SharedPlayback {
     queue: Mutex<RingQueue>,
     playing: AtomicBool,
@@ -360,6 +508,7 @@ struct SharedPlayback {
     mono: AtomicBool,
     loop_track: AtomicBool,
     auto_advance: AtomicBool,
+    shuffle: AtomicBool,
     volume_bits: AtomicU32,
     /// Current playback position in milliseconds.
     pos_ms: AtomicU64,
@@ -385,8 +534,40 @@ struct SharedPlayback {
     /// Ordered playable track queue for zero-GUI background autoplay across workspaces.
     playlist: Mutex<Vec<PathBuf>>,
     playlist_idx: AtomicUsize,
+    /// Non-repeating shuffle queue & mirrored cursor.
+    shuffle_queue: Mutex<ShuffleQueue>,
+    shuffle_cursor: AtomicUsize,
     /// Current track path & tech info.
     meta: Mutex<(Option<PathBuf>, AudioTechInfo, Option<String>)>,
+}
+
+impl SharedPlayback {
+    fn current_playlist_index(&self, tracks: &[PathBuf]) -> Option<usize> {
+        let stored = self.playlist_idx.load(Ordering::Acquire);
+        if stored < tracks.len() {
+            return Some(stored);
+        }
+        self.meta
+            .lock()
+            .ok()
+            .and_then(|m| m.0.clone())
+            .and_then(|cp| tracks.iter().position(|p| path_eq_ci(p, &cp)))
+    }
+
+    fn set_shuffle(&self, on: bool) {
+        self.shuffle.store(on, Ordering::Release);
+        if on {
+            let (len, cur_idx) = self
+                .playlist
+                .lock()
+                .map(|pl| (pl.len(), self.current_playlist_index(&pl)))
+                .unwrap_or((0, None));
+            if let Ok(mut sq) = self.shuffle_queue.lock() {
+                sq.rebuild(len, cur_idx);
+                self.shuffle_cursor.store(sq.cursor, Ordering::Release);
+            }
+        }
+    }
 }
 
 fn path_eq_ci(a: &Path, b: &Path) -> bool {
@@ -432,6 +613,11 @@ impl AudioControlHandle {
             let _ = tx.send(DecoderCmd::AdvancePrev);
         }
     }
+
+    #[allow(dead_code)]
+    pub fn set_shuffle(&self, on: bool) {
+        self.shared.set_shuffle(on);
+    }
 }
 
 pub struct AudioEngine {
@@ -454,6 +640,7 @@ impl AudioEngine {
             mono: AtomicBool::new(false),
             loop_track: AtomicBool::new(false),
             auto_advance: AtomicBool::new(true),
+            shuffle: AtomicBool::new(false),
             volume_bits: AtomicU32::new(0.80f32.to_bits()),
             pos_ms: AtomicU64::new(0),
             dur_ms: AtomicU64::new(0),
@@ -472,6 +659,8 @@ impl AudioEngine {
             out_sample_rate: AtomicU32::new(48_000),
             playlist: Mutex::new(Vec::new()),
             playlist_idx: AtomicUsize::new(usize::MAX),
+            shuffle_queue: Mutex::new(ShuffleQueue::new()),
+            shuffle_cursor: AtomicUsize::new(usize::MAX),
             meta: Mutex::new((None, AudioTechInfo::default(), None)),
         });
 
@@ -505,14 +694,46 @@ impl AudioEngine {
             .as_deref()
             .and_then(|cp| tracks.iter().position(|p| path_eq_ci(p, cp)))
             .unwrap_or(usize::MAX);
-        if let Ok(mut pl) = self.shared.playlist.lock() {
-            *pl = tracks;
-        }
+        let len = tracks.len();
+        let playlist_changed = if let Ok(mut pl) = self.shared.playlist.lock() {
+            let same = pl.len() == tracks.len()
+                && pl.iter().zip(tracks.iter()).all(|(a, b)| path_eq_ci(a, b));
+            if !same {
+                *pl = tracks;
+            }
+            !same
+        } else {
+            false
+        };
         self.shared.playlist_idx.store(idx, Ordering::Release);
+        let cur_opt = (idx < len).then_some(idx);
+        if let Ok(mut sq) = self.shared.shuffle_queue.lock() {
+            if playlist_changed || sq.order.len() != len {
+                sq.rebuild(len, cur_opt);
+            } else if let Some(c) = cur_opt {
+                sq.sync_to_track(len, c);
+            }
+            self.shared
+                .shuffle_cursor
+                .store(sq.cursor, Ordering::Release);
+        }
     }
 
     pub fn set_auto_advance(&self, on: bool) {
         self.shared.auto_advance.store(on, Ordering::Relaxed);
+    }
+
+    pub fn set_shuffle(&self, on: bool) {
+        self.shared.set_shuffle(on);
+    }
+
+    pub fn advance_relative(&self, delta: isize) {
+        let cmd = if delta < 0 {
+            DecoderCmd::AdvancePrev
+        } else {
+            DecoderCmd::AdvanceNext
+        };
+        let _ = self.cmd_tx.send(cmd);
     }
 
     pub fn load_and_play(&self, path: PathBuf) {
@@ -1223,11 +1444,18 @@ fn load_track_into_shared(
                 q.generation += 1;
             }
             if let Ok(pl) = shared.playlist.lock() {
+                let len = pl.len();
                 let idx = pl
                     .iter()
                     .position(|p| path_eq_ci(p, &path))
                     .unwrap_or(usize::MAX);
                 shared.playlist_idx.store(idx, Ordering::Release);
+                if idx < len {
+                    if let Ok(mut sq) = shared.shuffle_queue.lock() {
+                        sq.sync_to_track(len, idx);
+                        shared.shuffle_cursor.store(sq.cursor, Ordering::Release);
+                    }
+                }
             }
             if let Ok(mut m) = shared.meta.lock() {
                 *m = (Some(path), tech, None);
@@ -1288,20 +1516,37 @@ fn handle_decoder_cmd(
                 return;
             }
 
-            let cur_idx = {
-                let stored = shared.playlist_idx.load(Ordering::Acquire);
-                if stored < tracks_snapshot.len() {
-                    Some(stored)
-                } else {
-                    shared
-                        .meta
-                        .lock()
-                        .ok()
-                        .and_then(|m| m.0.clone())
-                        .and_then(|cp| tracks_snapshot.iter().position(|p| path_eq_ci(p, &cp)))
-                }
-            };
+            let cur_idx = shared.current_playlist_index(&tracks_snapshot);
             let len = tracks_snapshot.len();
+
+            if shared.shuffle.load(Ordering::Acquire) {
+                let mut cur_for_step = cur_idx;
+                for _ in 0..len {
+                    let next_idx = {
+                        let Ok(mut sq) = shared.shuffle_queue.lock() else {
+                            break;
+                        };
+                        let picked = sq.step(len, cur_for_step, step_back);
+                        shared.shuffle_cursor.store(sq.cursor, Ordering::Release);
+                        picked
+                    };
+                    let Some(candidate_idx) = next_idx else {
+                        break;
+                    };
+                    cur_for_step = Some(candidate_idx);
+                    let candidate_path = tracks_snapshot[candidate_idx].clone();
+                    if !candidate_path.is_file() {
+                        continue;
+                    }
+                    if load_track_into_shared(shared, source, candidate_path, 0.0, true) {
+                        shared.playlist_idx.store(candidate_idx, Ordering::Release);
+                        return;
+                    }
+                }
+                shared.playing.store(false, Ordering::Release);
+                return;
+            }
+
             let start_idx = match cur_idx {
                 Some(i) if step_back => (i + len - 1) % len,
                 Some(i) => (i + 1) % len,
@@ -1616,5 +1861,56 @@ mod tests {
         assert!(wide[target_band].level > 0.70);
         assert!(wide[target_band].pan.abs() < 1e-4);
         assert!(wide[target_band].width > 0.99);
+    }
+
+    #[test]
+    fn shuffle_queue_non_repeating_permutation_and_wrap_around() {
+        let len = 8usize;
+        let mut sq = ShuffleQueue::with_seed(0xCAFE_BABE_1234_5678);
+        // Pin current track 3 at slot 0 so immediate Next never repeats track 3
+        sq.rebuild(len, Some(3));
+        assert_eq!(sq.order.len(), len);
+        assert_eq!(sq.order[0], 3);
+        assert_eq!(sq.cursor, 0);
+
+        // Full cycle through all 8 tracks visits every index exactly once
+        let mut visited = vec![3usize];
+        let mut cur = 3usize;
+        for _ in 1..len {
+            let nxt = sq.step(len, Some(cur), false).expect("next shuffle track");
+            assert_ne!(nxt, cur, "shuffle must never immediately repeat the same track");
+            visited.push(nxt);
+            cur = nxt;
+        }
+        let mut sorted = visited.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..len).collect::<Vec<_>>());
+
+        // Wrap-around reshuffles cleanly and NEVER immediately repeats the last track
+        let last_of_cycle1 = cur;
+        let first_of_cycle2 = sq
+            .step(len, Some(last_of_cycle1), false)
+            .expect("wrap-around next track");
+        assert_ne!(
+            first_of_cycle2, last_of_cycle1,
+            "wrap-around reshuffle must not immediately repeat the last track"
+        );
+        assert_eq!(sq.cursor, 0);
+
+        // Stepping forward then backward returns to exact previous track in current order
+        let second_of_cycle2 = sq.step(len, Some(first_of_cycle2), false).unwrap();
+        assert_ne!(second_of_cycle2, first_of_cycle2);
+        let back_to_first = sq.step(len, Some(second_of_cycle2), true).unwrap();
+        assert_eq!(back_to_first, first_of_cycle2);
+
+        // Backward wrap from slot 0 goes to slot len-1 (different from slot 0 for len > 1)
+        let wrapped_prev = sq.step(len, Some(first_of_cycle2), true).unwrap();
+        assert_eq!(sq.cursor, len - 1);
+        assert_ne!(wrapped_prev, first_of_cycle2);
+
+        // Edge cases: empty & single-track playlists
+        assert_eq!(sq.step(0, None, false), None);
+        assert_eq!(sq.step(1, Some(0), false), Some(0));
+        assert_eq!(sq.step(1, Some(0), true), Some(0));
     }
 }

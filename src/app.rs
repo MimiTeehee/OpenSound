@@ -16,7 +16,7 @@ use crate::converter::{
 use crate::dnd;
 use crate::downloader::{self, DownloadManager, ToolInstaller, ToolStatus};
 use crate::glass::{self, DecodedWallpaper, DragHitZones};
-use crate::inline_rename::{self, InlineRenameOutcome, InlineRenameState};
+use crate::inline_rename::{self, InlineEditField, InlineRenameOutcome, InlineRenameState};
 use crate::liquid_glass_gl::{self, GlassDrawParams};
 use crate::modals::{
     self, ActiveModal, BulkRenameModalState, MediaStudioState, ModalAction, SettingsModalState,
@@ -279,9 +279,11 @@ pub struct OpenSoundApp {
 
     // True multi-cursor inline F2 rename, modals, toasts, responsive sidebar
     inline_rename: Option<InlineRenameState>,
+    last_visible_edit_fields: Vec<InlineEditField>,
     modal: ActiveModal,
     toast: Option<Toast>,
     resizing_sidebar: bool,
+    bookmark_drag: Option<(usize, Pos2, bool)>,
     sidebar_narrow_override: bool,
     sidebar_drew_tl: bool,
 }
@@ -301,6 +303,7 @@ impl OpenSoundApp {
         audio.set_mono(cfg.mono);
         audio.set_loop_track(cfg.loop_track);
         audio.set_auto_advance(cfg.auto_advance);
+        audio.set_shuffle(cfg.shuffle);
 
         let (start_dir, auto_play_file) = match initial_arg {
             Some(p) if p.is_file() && tags::is_media_file(&p) => {
@@ -395,9 +398,11 @@ impl OpenSoundApp {
             bg_analyze_results: Arc::new(Mutex::new(Vec::new())),
             bg_analyze_pending: Arc::new(AtomicU64::new(0)),
             inline_rename: None,
+            last_visible_edit_fields: InlineEditField::ALL.to_vec(),
             modal: ActiveModal::None,
             toast: None,
             resizing_sidebar: false,
+            bookmark_drag: None,
             sidebar_narrow_override: false,
             sidebar_drew_tl: false,
         };
@@ -520,7 +525,7 @@ impl OpenSoundApp {
         self.active_cover_bytes = path.and_then(tags::read_cover_art);
         self.active_cover_tex = self.active_cover_bytes.as_deref().and_then(|bytes| {
             let img = image::load_from_memory(bytes).ok()?;
-            let thumb = img.thumbnail(96, 96).to_rgba8();
+            let thumb = img.thumbnail(512, 512).to_rgba8();
             let size = [thumb.width() as usize, thumb.height() as usize];
             let cimg = egui::ColorImage::from_rgba_unmultiplied(size, thumb.as_raw());
             Some(ctx.load_texture("opensound_active_cover", cimg, TextureOptions::LINEAR))
@@ -877,34 +882,12 @@ impl OpenSoundApp {
     }
 
     fn play_relative(&mut self, delta: isize, ctx: &egui::Context) {
-        let vis = self.filtered_indices();
-        if vis.is_empty() {
+        if self.filtered_indices().is_empty() {
             return;
         }
-        let cur_path = self.audio.snapshot().path;
-        let cur_pos = cur_path
-            .as_deref()
-            .and_then(|cp| vis.iter().position(|&idx| self.tracks[idx].path == cp));
-        let next_pos = match cur_pos {
-            Some(p) => {
-                let n = p as isize + delta;
-                if n < 0 {
-                    vis.len() - 1
-                } else if n as usize >= vis.len() {
-                    0
-                } else {
-                    n as usize
-                }
-            }
-            None => 0,
-        };
-        let target_idx = vis[next_pos];
-        let target_path = self.tracks[target_idx].path.clone();
-        self.selected.clear();
-        self.selected_folders.clear();
-        self.selected.insert(target_idx);
-        self.anchor_row = Some(target_idx);
-        self.play_path(&target_path, ctx);
+        self.sync_audio_playlist();
+        self.audio.advance_relative(delta);
+        ctx.request_repaint_after(Duration::from_millis(16));
     }
 
     fn selected_items_or_playing(&self) -> Vec<(PathBuf, TrackTags)> {
@@ -1371,33 +1354,172 @@ impl OpenSoundApp {
         );
     }
 
-    /// Starts OpenExplorer-style multi-cursor inline rename across ALL selected tracks & folders!
+    /// Starts OpenExplorer-style multi-cursor inline rename & Tab multi-field tagging
+    /// across ALL selected tracks & folders!
     fn start_inline_rename(&mut self) {
-        let mut entries: Vec<(PathBuf, bool)> = Vec::new();
+        let mut entries: Vec<(PathBuf, bool, TrackTags)> = Vec::new();
         for sd in &self.subdirs {
             if self.selected_folders.contains(&sd.path) {
-                entries.push((sd.path.clone(), true));
+                entries.push((sd.path.clone(), true, TrackTags::default()));
             }
         }
         let mut indices: Vec<usize> = self.selected.iter().copied().collect();
         indices.sort_unstable();
         for i in indices {
             if let Some(tr) = self.tracks.get(i) {
-                entries.push((tr.path.clone(), false));
+                entries.push((tr.path.clone(), false, tr.tags.clone()));
             }
         }
         if entries.is_empty() {
             return;
         }
-        self.inline_rename = InlineRenameState::new(entries);
+        self.inline_rename = InlineRenameState::new_with_tags(entries);
     }
 
     fn commit_inline_rename(&mut self, ctx: &egui::Context) {
         let Some(state) = self.inline_rename.take() else {
             return;
         };
+        let tag_commits = state.build_tag_commits();
         let preview = state.build_commit_preview();
-        self.apply_rename_preview(&preview, ctx);
+        let has_renames = preview.iter().any(|p| p.changed);
+
+        if tag_commits.is_empty() && !has_renames {
+            return;
+        }
+
+        // Collect every affected path so the active audio handle is suspended/resumed safely ONCE
+        let mut all_affected: Vec<PathBuf> = Vec::new();
+        let mut push_unique = |p: &PathBuf| {
+            if !all_affected.iter().any(|x| {
+                x.to_string_lossy()
+                    .eq_ignore_ascii_case(&p.to_string_lossy())
+            }) {
+                all_affected.push(p.clone());
+            }
+        };
+        for (p, _) in &tag_commits {
+            push_unique(p);
+        }
+        for item in preview.iter().filter(|p| p.changed) {
+            push_unique(&item.old_path);
+        }
+
+        let suspended = self.audio.suspend_for_file_edit(&all_affected);
+
+        // 1. Apply staged inline tag edits first (while files are still at original paths)
+        let mut tags_ok = 0usize;
+        let mut last_tag_err: Option<String> = None;
+        for (p, patch) in &tag_commits {
+            match tags::write_tag_patch(p, patch) {
+                Ok(()) => tags_ok += 1,
+                Err(e) => last_tag_err = Some(e),
+            }
+        }
+
+        // 2. Apply staged filename renames atomically
+        let mut renamed_ok = 0usize;
+        let mut mapped: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut rename_err: Option<String> = None;
+        if has_renames {
+            match rename::execute_batch_rename(&preview) {
+                Ok(m) => {
+                    renamed_ok = m.len();
+                    mapped = m;
+                }
+                Err(e) => rename_err = Some(e),
+            }
+        }
+
+        // 3. Resume active audio cleanly on its final (possibly renamed) path
+        if let Some((old_p, pos, was_playing)) = suspended {
+            let new_p = mapped
+                .iter()
+                .find(|(o, _)| {
+                    o.to_string_lossy()
+                        .eq_ignore_ascii_case(&old_p.to_string_lossy())
+                })
+                .map(|(_, n)| n.clone())
+                .unwrap_or(old_p);
+            self.last_synced_path = Some(new_p.clone());
+            self.audio
+                .resume_after_file_edit(new_p.clone(), pos, was_playing);
+            if renamed_ok > 0 {
+                self.waveform.request(&new_p, ctx);
+            }
+        }
+
+        if tags_ok > 0 {
+            self.active_cover_path = None;
+        }
+
+        // 4. Refresh directory & re-select edited/renamed items cleanly
+        let final_selection: Vec<PathBuf> = all_affected
+            .iter()
+            .map(|p| {
+                mapped
+                    .iter()
+                    .find(|(o, _)| {
+                        o.to_string_lossy()
+                            .eq_ignore_ascii_case(&p.to_string_lossy())
+                    })
+                    .map(|(_, n)| n.clone())
+                    .unwrap_or_else(|| p.clone())
+            })
+            .collect();
+
+        if tags_ok > 0 || renamed_ok > 0 {
+            let dir = self.cur_dir.clone();
+            self.load_directory(dir, false, ctx);
+            for np in &final_selection {
+                if np.is_dir() {
+                    self.selected_folders.insert(np.clone());
+                } else if let Some(idx) = self.tracks.iter().position(|t| {
+                    t.path
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&np.to_string_lossy())
+                }) {
+                    self.selected.insert(idx);
+                }
+            }
+        }
+
+        // 5. Crisp toast summary
+        if let Some(err) = rename_err.or(last_tag_err) {
+            self.notify(err, true);
+        } else if tags_ok > 0 && renamed_ok > 0 {
+            let msg = if tags_ok == renamed_ok {
+                format!(
+                    "Updated tags & renamed {} {}",
+                    renamed_ok,
+                    if renamed_ok == 1 { "track" } else { "tracks" }
+                )
+            } else {
+                format!(
+                    "Updated tags ({tags_ok}) & renamed {renamed_ok} {}",
+                    if renamed_ok == 1 { "item" } else { "items" }
+                )
+            };
+            self.notify(msg, false);
+        } else if tags_ok > 0 {
+            self.notify(
+                format!(
+                    "Saved tags to {} {}",
+                    tags_ok,
+                    if tags_ok == 1 { "track" } else { "tracks" }
+                ),
+                false,
+            );
+        } else if renamed_ok > 0 {
+            self.notify(
+                format!(
+                    "Renamed {} {}",
+                    renamed_ok,
+                    if renamed_ok == 1 { "item" } else { "items" }
+                ),
+                false,
+            );
+        }
     }
 
     fn apply_rename_preview(&mut self, preview: &[rename::RenamePreviewItem], ctx: &egui::Context) {
@@ -1600,6 +1722,10 @@ impl eframe::App for OpenSoundApp {
                 self.marquee_origin = None;
                 self.marquee_base_tracks.clear();
                 self.marquee_base_folders.clear();
+            }
+            if self.resizing_sidebar {
+                self.resizing_sidebar = false;
+                self.flush_cfg_if_dirty(true);
             }
         }
 
@@ -1879,10 +2005,10 @@ impl eframe::App for OpenSoundApp {
             return;
         }
 
-        // When multi-cursor inline rename is active, route ALL keyboard input directly to it!
+        // When multi-cursor inline rename / inline tagging is active, route ALL keyboard input directly to it!
         if !modal_open && self.inline_rename.is_some() {
             let outcome = if let Some(ref mut st) = self.inline_rename {
-                st.handle_input(ctx, win_sc, wndproc_hooked)
+                st.handle_input(ctx, win_sc, wndproc_hooked, &self.last_visible_edit_fields)
             } else {
                 InlineRenameOutcome::Continue
             };
@@ -2352,7 +2478,7 @@ impl eframe::App for OpenSoundApp {
                                     self.cfg.visualizer_stack.len(),
                                 );
                                 let dock_h = stack_h
-                                    + if ui.available_width() >= 760.0 {
+                                    + if ui.available_width() >= 820.0 {
                                         112.0
                                     } else {
                                         148.0
@@ -2369,6 +2495,17 @@ impl eframe::App for OpenSoundApp {
                                 self.render_visualizer_block(ui, &t, &snap);
                                 self.render_transport_bar(ui, &t, &snap);
                                 ui.add_space(6.0);
+                            }
+                            VisualizerPosition::Showcase => {
+                                // Big Cover Now-Playing Showcase above File List (non-compact!)
+                                self.render_big_cover_showcase(
+                                    ui,
+                                    &t,
+                                    &snap,
+                                    &mut drag_zones,
+                                    &to_phys,
+                                );
+                                self.render_file_list(ui, &t, canvas_bg, &snap, 0.0);
                             }
                             VisualizerPosition::Hidden => {
                                 // Full-height File List + Sleek macOS Tahoe Liquid Glass Compact Playbar Capsule!
@@ -2415,11 +2552,13 @@ impl eframe::App for OpenSoundApp {
 
         let _ = central_resp;
 
-        // Push collected HTCAPTION drag rects to Win32 WndProc (empty when modal/drag/marquee active!)
+        // Push collected HTCAPTION drag rects to Win32 WndProc (empty when modal/drag/marquee/resize active!)
         if modal_open
             || self.pending_drag.is_some()
             || self.marquee_origin.is_some()
             || self.inline_rename.is_some()
+            || self.resizing_sidebar
+            || self.bookmark_drag.is_some()
         {
             glass::set_window_drag_hit_zones(DragHitZones::default());
         } else {
@@ -2490,6 +2629,7 @@ impl eframe::App for OpenSoundApp {
                     if audio_dirty {
                         self.audio.set_auto_advance(self.cfg.auto_advance);
                         self.audio.set_loop_track(self.cfg.loop_track);
+                        self.audio.set_shuffle(self.cfg.shuffle);
                     }
                     if theme_dirty {
                         self.theme = TahoeTheme::for_mode(self.cfg.theme_mode);
@@ -2586,10 +2726,12 @@ impl OpenSoundApp {
 
         let mut nav_dir: Option<PathBuf> = None;
         let mut unpin_idx: Option<usize> = None;
+        let mut bm_reorder: Option<(usize, usize)> = None;
         let mut open_in_oe: Option<PathBuf> = None;
         let mut close_clicked = false;
+        let has_modal = !matches!(self.modal, ActiveModal::None);
 
-        egui::SidePanel::left("os_sidebar")
+        let panel_resp = egui::SidePanel::left("os_sidebar")
             .resizable(false)
             .show_separator_line(false)
             .exact_width(cur_w)
@@ -2601,7 +2743,7 @@ impl OpenSoundApp {
             .show(ctx, |ui| {
                 let panel_r = ui.max_rect();
                 ui.set_clip_rect(panel_r);
-                if !matches!(self.modal, ActiveModal::None) {
+                if has_modal {
                     ui.disable();
                 }
 
@@ -2628,7 +2770,9 @@ impl OpenSoundApp {
                     );
                 }
 
-                let drag_r = glass_r.shrink(6.0);
+                // Register floating sidebar interior as native Win32 HTCAPTION window-drag zone;
+                // interactive rows, controls, scrollbar & resize handle are excluded below!
+                let drag_r = glass_r.shrink(4.0);
                 if drag_r.is_positive() {
                     drag_zones.drag_rects.push(to_phys(drag_r));
                 }
@@ -2648,7 +2792,7 @@ impl OpenSoundApp {
                 child.set_clip_rect(inner.intersect(panel_r));
                 let ui = &mut child;
 
-                // Header Row: Traffic Lights + Draggable Gap + [◫] Sidebar Collapse
+                // Header Row: Traffic Lights + Draggable Empty Gap + [◫] Sidebar Collapse
                 ui.horizontal(|ui| {
                     ui.set_height(28.0);
                     ui.spacing_mut().item_spacing.x = 0.0;
@@ -2697,7 +2841,6 @@ impl OpenSoundApp {
                 ui.add_space(8.0);
 
                 // macOS Tahoe 2-Tab Segmented Liquid Glass Switcher: `Music` | `Convert`
-                // (replaces the old redundant `← ↑ 🔖 📁` bar!)
                 let seg_w = (ui.available_width() - 4.0).max(120.0);
                 let active_tab_idx = match self.active_tab {
                     MainTab::Music => 0,
@@ -2728,6 +2871,7 @@ impl OpenSoundApp {
 
                 // Scrollable sidebar body
                 let sb_id = Id::new("os_sb_scroll");
+                let mut scroll_excl_rects: Vec<Rect> = Vec::new();
                 let sc = egui::ScrollArea::vertical()
                     .id_salt(sb_id)
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -2736,15 +2880,20 @@ impl OpenSoundApp {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         let row_w = (ui.available_width() - 16.0).max(96.0);
 
-                        // Section: Libraries / Pinned Folders
-                        ui.label(
+                        // Section: Libraries / Pinned Folders (with OpenExplorer 1:1 drag-to-reorder!)
+                        let lib_hdr_resp = ui.label(
                             RichText::new("LIBRARIES")
                                 .size(10.5)
                                 .strong()
                                 .color(t.secondary),
                         );
                         ui.add_space(2.0);
+
                         let pinned = self.cfg.pinned_folders.clone();
+                        let mut bm_row_rects: Vec<(usize, Rect)> = Vec::with_capacity(pinned.len());
+                        let bm_drag_active_before =
+                            self.bookmark_drag.is_some_and(|(_, _, act)| act);
+
                         for (idx, p) in pinned.iter().enumerate() {
                             let active = self.active_tab == MainTab::Music
                                 && downloader::same_dir_ci(p, &self.cur_dir);
@@ -2757,12 +2906,23 @@ impl OpenSoundApp {
                                 Vec2::new(row_w, 27.0),
                                 egui::Sense::click(),
                             );
-                            drag_zones.exclude_rects.push(to_phys(r));
+                            scroll_excl_rects.push(r);
+                            bm_row_rects.push((idx, r));
                             self.drop_targets.push((r, p.clone(), name.to_string()));
                             if active {
                                 theme::paint_squircle_filled(ui.painter(), r, 7.0, act_fill);
-                            } else if resp.hovered() {
+                            } else if resp.hovered() && !bm_drag_active_before {
                                 theme::paint_squircle_filled(ui.painter(), r, 7.0, hov_fill);
+                            }
+                            if let Some((d_idx, _, true)) = self.bookmark_drag {
+                                if d_idx == idx {
+                                    ui.painter().rect_stroke(
+                                        r.shrink(0.5),
+                                        CornerRadius::same(7),
+                                        Stroke::new(1.2, t.accent.gamma_multiply(0.85)),
+                                        StrokeKind::Middle,
+                                    );
+                                }
                             }
                             let ic_r = Rect::from_min_size(
                                 Pos2::new(r.left() + 8.0, r.center().y - 8.0),
@@ -2798,7 +2958,26 @@ impl OpenSoundApp {
                                 Align::Min,
                             );
 
-                            if resp.clicked() {
+                            // Arm pinned-folder drag-to-reorder on press inside row
+                            if !has_modal
+                                && !self.resizing_sidebar
+                                && self.bookmark_drag.is_none()
+                                && self.pending_drag.is_none()
+                            {
+                                if let Some(press_pos) = ctx.input(|i| {
+                                    if i.pointer.primary_pressed() {
+                                        i.pointer.interact_pos()
+                                    } else {
+                                        None
+                                    }
+                                }) {
+                                    if r.contains(press_pos) {
+                                        self.bookmark_drag = Some((idx, press_pos, false));
+                                    }
+                                }
+                            }
+
+                            if resp.clicked() && !bm_drag_active_before {
                                 self.active_tab = MainTab::Music;
                                 self.focus_region = FocusRegion::Explorer;
                                 nav_dir = Some(p.clone());
@@ -2814,6 +2993,62 @@ impl OpenSoundApp {
                                     ui.close_menu();
                                 }
                             });
+                        }
+
+                        // Track & paint OpenExplorer-style pinned folder drag-to-reorder indicator
+                        if let Some((from_idx, origin, ref mut active)) = self.bookmark_drag {
+                            let (down, cur_pos) = ctx.input(|i| {
+                                (
+                                    i.pointer.primary_down(),
+                                    i.pointer.interact_pos().or(i.pointer.hover_pos()),
+                                )
+                            });
+                            if let Some(p) = cur_pos {
+                                if !*active && p.distance(origin) >= 6.0 {
+                                    *active = true;
+                                }
+                            }
+                            if *active {
+                                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                                if let Some(p) = cur_pos {
+                                    let mut target_slot = bm_row_rects.len();
+                                    let mut line_y = bm_row_rects
+                                        .last()
+                                        .map(|(_, r)| r.bottom())
+                                        .unwrap_or(lib_hdr_resp.rect.bottom());
+                                    let mut line_x0 = lib_hdr_resp.rect.left() + 6.0;
+                                    let mut line_x1 = lib_hdr_resp.rect.left() + row_w - 6.0;
+                                    for (pos_i, &(_, r)) in bm_row_rects.iter().enumerate() {
+                                        line_x0 = r.left() + 8.0;
+                                        line_x1 = r.right() - 6.0;
+                                        if p.y < r.center().y {
+                                            target_slot = pos_i;
+                                            line_y = r.top();
+                                            break;
+                                        }
+                                    }
+                                    if down {
+                                        let pt = ui.painter();
+                                        pt.line_segment(
+                                            [Pos2::new(line_x0, line_y), Pos2::new(line_x1, line_y)],
+                                            Stroke::new(2.0, t.accent),
+                                        );
+                                        pt.circle_filled(Pos2::new(line_x0, line_y), 3.0, t.accent);
+                                    } else {
+                                        let dst_idx = if target_slot < bm_row_rects.len() {
+                                            bm_row_rects[target_slot].0
+                                        } else {
+                                            self.cfg.pinned_folders.len()
+                                        };
+                                        bm_reorder = Some((from_idx, dst_idx));
+                                        self.bookmark_drag = None;
+                                    }
+                                } else if !down {
+                                    self.bookmark_drag = None;
+                                }
+                            } else if !down {
+                                self.bookmark_drag = None;
+                            }
                         }
 
                         // Section: Subfolders
@@ -2832,7 +3067,7 @@ impl OpenSoundApp {
                                     Vec2::new(row_w, 25.0),
                                     egui::Sense::click(),
                                 );
-                                drag_zones.exclude_rects.push(to_phys(r));
+                                scroll_excl_rects.push(r);
                                 self.drop_targets
                                     .push((r, sub.path.clone(), sub.name.clone()));
                                 if resp.hovered() {
@@ -2894,7 +3129,7 @@ impl OpenSoundApp {
                                 Vec2::new(row_w, 25.0),
                                 egui::Sense::click(),
                             );
-                            drag_zones.exclude_rects.push(to_phys(r));
+                            scroll_excl_rects.push(r);
                             self.drop_targets.push((r, drv.clone(), lbl.clone()));
                             if resp.hovered() {
                                 theme::paint_squircle_filled(ui.painter(), r, 6.5, hov_fill);
@@ -2924,6 +3159,26 @@ impl OpenSoundApp {
                             }
                         }
                     });
+
+                // Exclude ONLY visible portions of sidebar rows (keeps empty space below Drives draggable!)
+                for rr in scroll_excl_rects {
+                    let vis = rr.intersect(sc.inner_rect);
+                    if vis.is_positive() {
+                        drag_zones.exclude_rects.push(to_phys(vis));
+                    }
+                }
+                // Exclude scrollbar hit strip ONLY when sidebar is actually scrollable
+                if sc.content_size.y > sc.inner_rect.height() + 1.0 {
+                    let sb_strip = Rect::from_min_max(
+                        Pos2::new(
+                            (sc.inner_rect.right() - 16.0).max(sc.inner_rect.left()),
+                            sc.inner_rect.top(),
+                        ),
+                        sc.inner_rect.max,
+                    );
+                    drag_zones.exclude_rects.push(to_phys(sb_strip));
+                }
+
                 if !glass_on {
                     theme::paint_scroll_edge_fades(
                         ui.painter(),
@@ -2942,29 +3197,93 @@ impl OpenSoundApp {
                     true,
                 );
 
-                // Sidebar right-edge resize handle
-                let handle_r = Rect::from_min_max(
-                    Pos2::new(panel_r.right() - 4.0, panel_r.top() + 8.0),
-                    Pos2::new(panel_r.right() + 2.0, panel_r.bottom() - 8.0),
-                );
-                let hresp = ui.interact(handle_r, Id::new("os_sb_resize"), egui::Sense::drag());
-                if hresp.hovered() || hresp.dragged() {
-                    ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-                }
-                if hresp.dragged() {
-                    self.resizing_sidebar = true;
-                    self.cfg.sidebar_width =
-                        (self.cfg.sidebar_width + hresp.drag_delta().x).clamp(165.0, 380.0);
-                    self.mark_cfg_dirty();
-                } else if self.resizing_sidebar {
-                    self.resizing_sidebar = false;
-                    self.flush_cfg_if_dirty(true);
-                }
+                glass_r
             });
+
+        // ── OpenExplorer 1:1 Smooth Sidebar Width Resize Handle (outside child clip!) ──
+        let panel_r = panel_resp.response.rect;
+        let glass_r = panel_resp.inner;
+        let handle_r = Rect::from_min_max(
+            Pos2::new(
+                (glass_r.right() - 3.0).min(panel_r.right() - 5.0),
+                panel_r.top() + 8.0,
+            ),
+            Pos2::new(panel_r.right() + 5.0, panel_r.bottom() - 8.0),
+        );
+        // CRITICAL: Exclude resize handle from Win32 HTCAPTION drag zones so OS never steals resize drags!
+        drag_zones.exclude_rects.push(to_phys(handle_r));
+
+        let (ptr_pos, prim_pressed, prim_down) = ctx.input(|i| {
+            (
+                i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+            )
+        });
+        let over_edge = !has_modal
+            && sb_open
+            && self.bookmark_drag.is_none()
+            && self.pending_drag.is_none()
+            && ptr_pos.is_some_and(|p| handle_r.contains(p));
+        if over_edge || self.resizing_sidebar {
+            ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        if over_edge && prim_pressed {
+            self.resizing_sidebar = true;
+        }
+        if self.resizing_sidebar {
+            if prim_down {
+                if let Some(p) = ptr_pos {
+                    let max_w = (screen_w * 0.40).clamp(165.0, 380.0);
+                    self.cfg.sidebar_width = (p.x - panel_r.left()).clamp(165.0, max_w);
+                    self.mark_cfg_dirty();
+                }
+            } else {
+                self.resizing_sidebar = false;
+                self.flush_cfg_if_dirty(true);
+            }
+        }
+        let edge_active = ctx.animate_bool_with_time(
+            Id::new("os_sb_edge_anim"),
+            over_edge || self.resizing_sidebar,
+            0.09,
+        );
+        if edge_active > 0.01 {
+            let line_x = (glass_r.right() + 2.5).min(panel_r.right());
+            let fg_painter = ctx.layer_painter(LayerId::new(
+                Order::Foreground,
+                Id::new("os_sb_divider_line"),
+            ));
+            fg_painter.line_segment(
+                [
+                    Pos2::new(line_x, glass_r.top() + 10.0),
+                    Pos2::new(line_x, glass_r.bottom() - 10.0),
+                ],
+                Stroke::new(
+                    1.5 + edge_active * 0.5,
+                    t.accent.gamma_multiply(0.75 * edge_active),
+                ),
+            );
+        }
 
         if close_clicked {
             self.request_close_or_tray(ctx);
             return;
+        }
+        if let Some((from_idx, dst_idx)) = bm_reorder {
+            let len = self.cfg.pinned_folders.len();
+            if from_idx < len {
+                let target = if dst_idx > from_idx {
+                    (dst_idx - 1).min(len - 1)
+                } else {
+                    dst_idx.min(len - 1)
+                };
+                if target != from_idx {
+                    let item = self.cfg.pinned_folders.remove(from_idx);
+                    self.cfg.pinned_folders.insert(target, item);
+                    self.cfg.save();
+                }
+            }
         }
         if let Some(i) = unpin_idx {
             if i < self.cfg.pinned_folders.len() {
@@ -3570,14 +3889,30 @@ impl OpenSoundApp {
     }
 
     /// Decluttered, Authentic Apple macOS 26 Tahoe Liquid Glass Transport Bar:
-    /// Prev, Play/Pause, Stop, Next + compact `Auto` & `Loop` glass capsules
-    /// (+ optional `A-B` / `Mono` ONLY when enabled in Settings -> Playback!)
-    /// + sleek pill `Filter…` + fixed macOS Tahoe Volume Pill + compact `Tag` & `Settings` glass icons.
+    /// `[ |<  ▶  ■  >| ]`, `[ Auto | Loop | Shuffle ]` (+ optional `A-B` / `Mono` in Settings),
+    /// sleek `Filter…` pill, linear Tahoe Volume Pill, and `[ Tag | ⚙ ]`.
     fn render_transport_bar(&mut self, ui: &mut Ui, t: &TahoeTheme, snap: &PlaybackSnapshot) {
         ui.add_space(5.0);
+        egui::Frame::new()
+            .inner_margin(Margin::symmetric(10, 2))
+            .show(ui, |ui| {
+                self.render_transport_controls_inner(ui, t, snap, 820.0, "main");
+            });
+    }
+
+    /// Reusable grouped macOS 26 Tahoe Liquid Glass transport strip shared cleanly by
+    /// Top/Bottom visualizer modes and Big Cover Showcase mode.
+    fn render_transport_controls_inner(
+        &mut self,
+        ui: &mut Ui,
+        t: &TahoeTheme,
+        snap: &PlaybackSnapshot,
+        single_row_min_w: f32,
+        id_salt: &str,
+    ) {
         let ctx = ui.ctx().clone();
         let pane_w = ui.available_width();
-        let single_row = pane_w >= 760.0;
+        let single_row = pane_w >= single_row_min_w;
 
         let mut act_prev = false;
         let mut act_play_toggle = false;
@@ -3726,7 +4061,7 @@ impl OpenSoundApp {
                 }
             };
 
-        // Grouped Apple Liquid Glass Mode Capsule (`[ Auto | Loop ]`, plus opt-in `A-B` / `Mono`)
+        // Grouped Apple Liquid Glass Mode Capsule (`[ Auto | Loop | Shuffle ]`, plus opt-in `A-B` / `Mono`)
         let paint_mode_pills = |ui: &mut Ui, app: &mut Self| {
             let show_ab = app.cfg.show_ab_loop_button;
             let show_mono = app.cfg.show_mono_button;
@@ -3736,19 +4071,38 @@ impl OpenSoundApp {
                 (Some(_), None) => "A-…",
                 _ => "A-B",
             };
-            let mut segs: Vec<(&str, bool, &str, u8)> = vec![
-                ("Auto", app.cfg.auto_advance, "Auto-Advance to Next Track (works on hidden workspaces / tray)", 0),
-                ("Loop", app.cfg.loop_track, "Loop Current Track", 1),
+            let mut segs: Vec<(&str, f32, bool, &str, u8)> = vec![
+                (
+                    "Auto",
+                    44.0,
+                    app.cfg.auto_advance,
+                    "Auto-Advance to Next Track (works on hidden workspaces / tray)",
+                    0,
+                ),
+                ("Loop", 44.0, app.cfg.loop_track, "Loop Current Track", 1),
+                (
+                    "Shuffle",
+                    54.0,
+                    app.cfg.shuffle,
+                    "Shuffle Queue (non-repeating across playlist, tray & media keys)",
+                    4,
+                ),
             ];
             if show_ab {
-                segs.push((ab_lbl, ab_active, "A-B Loop (click to set A → set B → clear)", 2));
+                segs.push((
+                    ab_lbl,
+                    44.0,
+                    ab_active,
+                    "A-B Loop (click to set A → set B → clear)",
+                    2,
+                ));
             }
             if show_mono {
-                segs.push(("Mono", app.cfg.mono, "Mono Sum Check", 3));
+                segs.push(("Mono", 46.0, app.cfg.mono, "Mono Sum Check", 3));
             }
-            let seg_w = 46.0f32;
             let pill_h = 30.0f32;
-            let pill_w = segs.len() as f32 * seg_w + (segs.len().saturating_sub(1)) as f32 * 5.0 + 10.0;
+            let sum_w: f32 = segs.iter().map(|s| s.1).sum();
+            let pill_w = sum_w + (segs.len().saturating_sub(1)) as f32 * 5.0 + 10.0;
             let (pr, _) = ui.allocate_exact_size(Vec2::new(pill_w, pill_h), egui::Sense::hover());
             theme::paint_liquid_glass_panel(
                 ui.painter(),
@@ -3765,7 +4119,7 @@ impl OpenSoundApp {
             );
             g.spacing_mut().item_spacing.x = 5.0;
 
-            for (idx, (lbl, active, tip, code)) in segs.iter().enumerate() {
+            for (idx, (lbl, seg_w, active, tip, code)) in segs.iter().enumerate() {
                 if idx > 0 {
                     let sep_x = g.cursor().left() - 2.5;
                     g.painter().line_segment(
@@ -3773,28 +4127,49 @@ impl OpenSoundApp {
                         Stroke::new(1.0, sep_col),
                     );
                 }
-                let (sr, resp) = g.allocate_exact_size(Vec2::new(seg_w, 24.0), egui::Sense::click());
+                let (sr, resp) =
+                    g.allocate_exact_size(Vec2::new(*seg_w, 24.0), egui::Sense::click());
                 if resp.hovered() {
                     g.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
                 if *active {
                     let act_bg = if t.dark {
-                        Color32::from_rgba_unmultiplied(t.accent.r(), t.accent.g(), t.accent.b(), if resp.hovered() { 82 } else { 62 })
+                        Color32::from_rgba_unmultiplied(
+                            t.accent.r(),
+                            t.accent.g(),
+                            t.accent.b(),
+                            if resp.hovered() { 82 } else { 62 },
+                        )
                     } else {
-                        Color32::from_rgba_unmultiplied(t.accent.r(), t.accent.g(), t.accent.b(), if resp.hovered() { 52 } else { 38 })
+                        Color32::from_rgba_unmultiplied(
+                            t.accent.r(),
+                            t.accent.g(),
+                            t.accent.b(),
+                            if resp.hovered() { 52 } else { 38 },
+                        )
                     };
                     g.painter().rect_filled(sr, CornerRadius::same(12), act_bg);
                 } else if resp.hovered() {
                     g.painter().rect_filled(sr, CornerRadius::same(12), hov_chip);
                 }
                 let txt_col = if *active {
-                    if t.dark { Color32::from_rgb(0x6C, 0xB8, 0xFF) } else { t.accent }
+                    if t.dark {
+                        Color32::from_rgb(0x6C, 0xB8, 0xFF)
+                    } else {
+                        t.accent
+                    }
                 } else if resp.hovered() {
                     t.text
                 } else {
                     t.secondary
                 };
-                g.painter().text(sr.center(), Align2::CENTER_CENTER, *lbl, FontId::proportional(11.5), txt_col);
+                g.painter().text(
+                    sr.center(),
+                    Align2::CENTER_CENTER,
+                    *lbl,
+                    FontId::proportional(11.5),
+                    txt_col,
+                );
                 if resp.on_hover_text(*tip).clicked() {
                     match *code {
                         0 => {
@@ -3805,6 +4180,11 @@ impl OpenSoundApp {
                         1 => {
                             app.cfg.loop_track = !app.cfg.loop_track;
                             app.audio.set_loop_track(app.cfg.loop_track);
+                            app.mark_cfg_dirty();
+                        }
+                        4 => {
+                            app.cfg.shuffle = !app.cfg.shuffle;
+                            app.audio.set_shuffle(app.cfg.shuffle);
                             app.mark_cfg_dirty();
                         }
                         2 => match (snap.loop_a, snap.loop_b) {
@@ -3975,105 +4355,101 @@ impl OpenSoundApp {
             }
         };
 
-        egui::Frame::new()
-            .inner_margin(Margin::symmetric(10, 2))
-            .show(ui, |ui| {
-                if single_row {
-                    ui.horizontal(|ui| {
-                        ui.set_height(30.0);
-                        ui.spacing_mut().item_spacing.x = 5.0;
+        if single_row {
+            ui.horizontal(|ui| {
+                ui.set_height(30.0);
+                ui.spacing_mut().item_spacing.x = 5.0;
 
-                        paint_transport_buttons(
-                            ui,
-                            &mut act_prev,
-                            &mut act_play_toggle,
-                            &mut act_stop,
-                            &mut act_next,
-                            &mut focused_playbar,
-                        );
-                        ui.add_space(4.0);
-                        paint_mode_pills(ui, self);
-                        ui.add_space(6.0);
+                paint_transport_buttons(
+                    ui,
+                    &mut act_prev,
+                    &mut act_play_toggle,
+                    &mut act_stop,
+                    &mut act_next,
+                    &mut focused_playbar,
+                );
+                ui.add_space(4.0);
+                paint_mode_pills(ui, self);
+                ui.add_space(6.0);
 
-                        let show_pct = pane_w >= 860.0;
-                        let vol_w = if show_pct { 154.0 } else { 112.0 };
-                        let right_reserve = vol_w + 76.0;
-                        let filter_w = (ui.available_width() - right_reserve).clamp(100.0, 260.0);
-                        paint_filter_pill(ui, self, filter_w);
+                let show_pct = pane_w >= single_row_min_w + 100.0;
+                let vol_w = if show_pct { 150.0 } else { 108.0 };
+                let right_reserve = vol_w + 76.0;
+                let filter_w = (ui.available_width() - right_reserve).clamp(84.0, 240.0);
+                paint_filter_pill(ui, self, filter_w);
 
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            paint_right_tools_pill(ui, &mut act_open_tag, &mut act_open_settings);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    paint_right_tools_pill(ui, &mut act_open_tag, &mut act_open_settings);
 
-                            ui.add_space(2.0);
-                            let vr = theme::draw_tahoe_volume_pill(
-                                ui,
-                                Id::new("os_vol_pill_wide"),
-                                &mut self.cfg.volume,
-                                &mut self.cfg.muted,
-                                vol_w,
-                                show_pct,
-                                t,
-                            );
-                            if vr.volume_changed || vr.mute_toggled {
-                                self.audio.set_volume(self.cfg.volume);
-                                self.audio.set_muted(self.cfg.muted);
-                                self.mark_cfg_dirty();
-                                focused_playbar = true;
-                            }
-                            if vr.drag_stopped {
-                                self.flush_cfg_if_dirty(true);
-                            }
-                        });
-                    });
-                } else {
-                    // Compact 2-row layout for narrow viewports (< 760px)
-                    ui.horizontal(|ui| {
-                        ui.set_height(30.0);
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        paint_transport_buttons(
-                            ui,
-                            &mut act_prev,
-                            &mut act_play_toggle,
-                            &mut act_stop,
-                            &mut act_next,
-                            &mut focused_playbar,
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            paint_right_tools_pill(ui, &mut act_open_tag, &mut act_open_settings);
-                            let show_pct = pane_w >= 480.0;
-                            let vol_w = (ui.available_width() - 8.0).clamp(80.0, 168.0);
-                            let vr = theme::draw_tahoe_volume_pill(
-                                ui,
-                                Id::new("os_vol_pill_compact"),
-                                &mut self.cfg.volume,
-                                &mut self.cfg.muted,
-                                vol_w,
-                                show_pct,
-                                t,
-                            );
-                            if vr.volume_changed || vr.mute_toggled {
-                                self.audio.set_volume(self.cfg.volume);
-                                self.audio.set_muted(self.cfg.muted);
-                                self.mark_cfg_dirty();
-                                focused_playbar = true;
-                            }
-                            if vr.drag_stopped {
-                                self.flush_cfg_if_dirty(true);
-                            }
-                        });
-                    });
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.set_height(30.0);
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        paint_mode_pills(ui, self);
-                        let filter_w = ui.available_width().max(80.0);
-                        paint_filter_pill(ui, self, filter_w);
-                    });
-                }
+                    ui.add_space(2.0);
+                    let vr = theme::draw_tahoe_volume_pill(
+                        ui,
+                        Id::new(("os_vol_pill_wide", id_salt)),
+                        &mut self.cfg.volume,
+                        &mut self.cfg.muted,
+                        vol_w,
+                        show_pct,
+                        t,
+                    );
+                    if vr.volume_changed || vr.mute_toggled {
+                        self.audio.set_volume(self.cfg.volume);
+                        self.audio.set_muted(self.cfg.muted);
+                        self.mark_cfg_dirty();
+                        focused_playbar = true;
+                    }
+                    if vr.drag_stopped {
+                        self.flush_cfg_if_dirty(true);
+                    }
+                });
             });
+        } else {
+            // Compact 2-row layout for narrow viewports
+            ui.horizontal(|ui| {
+                ui.set_height(30.0);
+                ui.spacing_mut().item_spacing.x = 5.0;
+                paint_transport_buttons(
+                    ui,
+                    &mut act_prev,
+                    &mut act_play_toggle,
+                    &mut act_stop,
+                    &mut act_next,
+                    &mut focused_playbar,
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    paint_right_tools_pill(ui, &mut act_open_tag, &mut act_open_settings);
+                    let show_pct = pane_w >= 460.0;
+                    let vol_w = (ui.available_width() - 8.0).clamp(80.0, 164.0);
+                    let vr = theme::draw_tahoe_volume_pill(
+                        ui,
+                        Id::new(("os_vol_pill_compact", id_salt)),
+                        &mut self.cfg.volume,
+                        &mut self.cfg.muted,
+                        vol_w,
+                        show_pct,
+                        t,
+                    );
+                    if vr.volume_changed || vr.mute_toggled {
+                        self.audio.set_volume(self.cfg.volume);
+                        self.audio.set_muted(self.cfg.muted);
+                        self.mark_cfg_dirty();
+                        focused_playbar = true;
+                    }
+                    if vr.drag_stopped {
+                        self.flush_cfg_if_dirty(true);
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.set_height(30.0);
+                ui.spacing_mut().item_spacing.x = 5.0;
+                paint_mode_pills(ui, self);
+                let filter_w = ui.available_width().max(78.0);
+                paint_filter_pill(ui, self, filter_w);
+            });
+        }
 
         if focused_playbar {
             self.focus_region = FocusRegion::Playbar;
@@ -4099,6 +4475,488 @@ impl OpenSoundApp {
         }
         if act_open_settings {
             self.open_settings(SettingsTab::Appearance);
+        }
+    }
+
+    /// Lush, spacious macOS 26 Tahoe Big Cover Now-Playing Showcase (non-compact!).
+    /// Renders high-res Apple squircle cover art on the left, rich track title / artist / album /
+    /// metadata chips / full-width sleek capsule scrubber with hover seek timestamp + timestamps /
+    /// and grouped Liquid Glass transport controls on the right.
+    fn render_big_cover_showcase(
+        &mut self,
+        ui: &mut Ui,
+        t: &TahoeTheme,
+        snap: &PlaybackSnapshot,
+        drag_zones: &mut DragHitZones,
+        to_phys: &impl Fn(Rect) -> [i32; 4],
+    ) {
+        let ctx = ui.ctx().clone();
+        let pad_x = 10.0;
+        let pane_w = (ui.available_width() - pad_x * 2.0).max(260.0);
+        let wide_art = pane_w >= 680.0;
+        let art_side = if wide_art { 168.0f32 } else { 128.0f32 };
+        let right_col_w = (pane_w - 28.0 - art_side - 18.0).max(160.0);
+        let two_row_transport = right_col_w < 610.0;
+        let card_h = if two_row_transport { 216.0 } else { 196.0 };
+
+        ui.add_space(2.0);
+        let (slot_r, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), card_h + 6.0), egui::Sense::hover());
+        let card_r = Rect::from_min_size(
+            Pos2::new(slot_r.left() + pad_x, slot_r.top() + 2.0),
+            Vec2::new(pane_w, card_h),
+        );
+        self.last_waveform_rect = card_r;
+        drag_zones.exclude_rects.push(to_phys(card_r));
+
+        // Translucent Tahoe Showcase card backdrop with crisp 1px specular rim
+        let card_fill = if t.dark {
+            Color32::from_rgba_unmultiplied(34, 34, 38, 172)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 198)
+        };
+        let card_border = if self.focus_region == FocusRegion::Playbar {
+            t.accent.gamma_multiply(0.65)
+        } else if t.dark {
+            Color32::from_white_alpha(26)
+        } else {
+            Color32::from_black_alpha(20)
+        };
+        theme::paint_squircle_filled(ui.painter(), card_r, 16.0, card_fill);
+        theme::paint_squircle_stroke(ui.painter(), card_r, 16.0, Stroke::new(1.0, card_border));
+
+        let mut open_tags = false;
+        let mut detect_bpm_target: Option<PathBuf> = None;
+
+        // Background click focuses playbar; right-click opens layout & cover lookup menu
+        let bg_resp = ui.interact(card_r, Id::new("os_big_cover_bg"), egui::Sense::click());
+        if bg_resp.clicked() {
+            self.focus_region = FocusRegion::Playbar;
+        }
+        let cur_path_opt = snap.path.clone();
+        bg_resp.context_menu(|ui| {
+            ui.set_min_width(220.0);
+            ui.label(
+                RichText::new("Layout")
+                    .size(11.0)
+                    .strong()
+                    .color(t.secondary),
+            );
+            for &pos in VisualizerPosition::ALL {
+                let sel = self.cfg.visualizer_position == pos;
+                let lbl = if sel {
+                    format!("✓  {}", pos.label())
+                } else {
+                    format!("     {}", pos.label())
+                };
+                if ui.selectable_label(sel, lbl).clicked() {
+                    self.cfg.visualizer_position = pos;
+                    self.mark_cfg_dirty();
+                    ui.close_menu();
+                }
+            }
+            ui.separator();
+            if ui.button("Lookup Cover / Edit Tags  Ctrl+T").clicked() {
+                open_tags = true;
+                ui.close_menu();
+            }
+            if let Some(ref p) = cur_path_opt {
+                if ui.button("Detect BPM & Key").clicked() {
+                    detect_bpm_target = Some(p.clone());
+                    ui.close_menu();
+                }
+            }
+        });
+
+        let inner = card_r.shrink2(Vec2::new(14.0, 12.0));
+
+        // 1. LEFT: Large Apple Continuous Squircle Cover Art with Ambient Shadow + Specular Rim
+        let art_y = inner.center().y - art_side * 0.5;
+        let art_r = Rect::from_min_size(Pos2::new(inner.left(), art_y), Vec2::splat(art_side));
+        let art_rad = if wide_art { 15.0 } else { 12.0 };
+
+        // Soft layered ambient shadow beneath cover art
+        for (dy, expand, alpha) in [
+            (6.0, 3.0, if t.dark { 48 } else { 22 }),
+            (3.0, 1.0, if t.dark { 62 } else { 28 }),
+            (1.0, 0.0, if t.dark { 44 } else { 18 }),
+        ] {
+            let sh_r = art_r.expand(expand).translate(Vec2::new(0.0, dy));
+            theme::paint_squircle_filled(
+                ui.painter(),
+                sh_r,
+                art_rad + expand * 0.5,
+                Color32::from_black_alpha(alpha),
+            );
+        }
+
+        let art_card_bg = if t.dark {
+            Color32::from_rgba_unmultiplied(46, 46, 52, 210)
+        } else {
+            Color32::from_rgba_unmultiplied(234, 234, 240, 235)
+        };
+        theme::paint_squircle_filled(ui.painter(), art_r, art_rad, art_card_bg);
+
+        if let Some(ref tex) = self.active_cover_tex {
+            theme::paint_squircle_image(ui.painter(), art_r, art_rad, tex, Color32::WHITE);
+        } else {
+            theme::draw_sf(
+                ui.painter(),
+                SfSymbol::MusicNote,
+                art_r,
+                if wide_art { 56.0 } else { 42.0 },
+                t.secondary.gamma_multiply(0.68),
+            );
+        }
+
+        // Specular 1px rim around cover art
+        let art_rim = if t.dark {
+            Color32::from_white_alpha(48)
+        } else {
+            Color32::from_black_alpha(26)
+        };
+        theme::paint_squircle_stroke(ui.painter(), art_r, art_rad, Stroke::new(1.0, art_rim));
+
+        let art_resp = ui.interact(art_r, Id::new("os_big_cover_art"), egui::Sense::click());
+        if art_resp.hovered() {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            theme::paint_squircle_filled(
+                ui.painter(),
+                art_r,
+                art_rad,
+                if t.dark {
+                    Color32::from_white_alpha(14)
+                } else {
+                    Color32::from_black_alpha(10)
+                },
+            );
+        }
+        let art_resp = art_resp.on_hover_text("Lookup Cover / Edit Tags (Ctrl+T)");
+        if art_resp.clicked() {
+            open_tags = true;
+        }
+        art_resp.context_menu(|ui| {
+            ui.set_min_width(210.0);
+            if ui.button("Lookup Cover / Edit Tags  Ctrl+T").clicked() {
+                open_tags = true;
+                ui.close_menu();
+            }
+            if let Some(ref p) = cur_path_opt {
+                if ui.button("Detect BPM & Key").clicked() {
+                    detect_bpm_target = Some(p.clone());
+                    ui.close_menu();
+                }
+            }
+            ui.separator();
+            for &pos in VisualizerPosition::ALL {
+                let sel = self.cfg.visualizer_position == pos;
+                let lbl = if sel {
+                    format!("✓  {}", pos.label())
+                } else {
+                    format!("     {}", pos.label())
+                };
+                if ui.selectable_label(sel, lbl).clicked() {
+                    self.cfg.visualizer_position = pos;
+                    self.mark_cfg_dirty();
+                    ui.close_menu();
+                }
+            }
+        });
+
+        // 2. RIGHT COLUMN: Title, Artist + Album, Metadata Chips, Full-Width Scrubber, Transport Bar
+        let right_r = Rect::from_min_max(
+            Pos2::new(art_r.right() + 18.0, inner.top()),
+            inner.max,
+        );
+
+        let cur_tags = snap
+            .path
+            .as_deref()
+            .and_then(|cp| {
+                self.tracks
+                    .iter()
+                    .find(|tr| {
+                        tr.path
+                            .to_string_lossy()
+                            .eq_ignore_ascii_case(&cp.to_string_lossy())
+                    })
+                    .map(|tr| tr.tags.clone())
+            })
+            .unwrap_or_default();
+
+        let display_title = if !cur_tags.title.is_empty() {
+            cur_tags.title.clone()
+        } else {
+            snap.path
+                .as_ref()
+                .and_then(|p| p.file_stem())
+                .and_then(|s| s.to_str())
+                .unwrap_or("OpenSound — Ready")
+                .to_string()
+        };
+
+        let mut cy = right_r.top() + 2.0;
+
+        // Track Title (`20px`, crisp single-line ellipsized)
+        let title_r = Rect::from_min_size(
+            Pos2::new(right_r.left(), cy),
+            Vec2::new(right_r.width(), 26.0),
+        );
+        paint_clipped_text(
+            ui.painter(),
+            title_r,
+            &display_title,
+            FontId::proportional(20.0),
+            t.text,
+            Align::Min,
+        );
+        cy += 27.0;
+
+        // Artist (`14.5px`, accent/secondary) + ` · Album (Year)` if present
+        let sub_r = Rect::from_min_size(
+            Pos2::new(right_r.left(), cy),
+            Vec2::new(right_r.width(), 20.0),
+        );
+        let artist_str = cur_tags.artist.trim();
+        let album_part = {
+            let alb = cur_tags.album.trim();
+            let yr = cur_tags.year.trim();
+            match (alb.is_empty(), yr.is_empty()) {
+                (false, false) => format!("{alb} ({yr})"),
+                (false, true) => alb.to_string(),
+                (true, false) => yr.to_string(),
+                (true, true) => String::new(),
+            }
+        };
+        if !artist_str.is_empty() || !album_part.is_empty() {
+            let mut sx = sub_r.left();
+            if !artist_str.is_empty() {
+                let art_font = FontId::proportional(14.5);
+                let g = ui
+                    .painter()
+                    .layout_no_wrap(artist_str.to_string(), art_font.clone(), t.accent);
+                let max_aw = if album_part.is_empty() {
+                    sub_r.width()
+                } else {
+                    (sub_r.width() * 0.55).max(80.0).min(g.size().x + 2.0)
+                };
+                let ar_r = Rect::from_min_size(Pos2::new(sx, sub_r.top()), Vec2::new(max_aw, 20.0));
+                paint_clipped_text(
+                    ui.painter(),
+                    ar_r,
+                    artist_str,
+                    art_font,
+                    t.accent,
+                    Align::Min,
+                );
+                sx = ar_r.right();
+            }
+            if !album_part.is_empty() && sx + 16.0 < sub_r.right() {
+                let rest_str = if artist_str.is_empty() {
+                    album_part
+                } else {
+                    format!("  ·  {album_part}")
+                };
+                let alb_r = Rect::from_min_max(Pos2::new(sx, sub_r.top()), sub_r.max);
+                paint_clipped_text(
+                    ui.painter(),
+                    alb_r,
+                    &rest_str,
+                    FontId::proportional(14.0),
+                    t.secondary,
+                    Align::Min,
+                );
+            }
+        } else {
+            let fallback_sub = snap
+                .path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or("Select a track or drop audio files");
+            paint_clipped_text(
+                ui.painter(),
+                sub_r,
+                fallback_sub,
+                FontId::proportional(13.5),
+                t.secondary,
+                Align::Min,
+            );
+        }
+        cy += 24.0;
+
+        // Compact Metadata Chips (`BPM`, `Key`, `Genre`) + Technical Audio Readout
+        let chips_r = Rect::from_min_size(
+            Pos2::new(right_r.left(), cy),
+            Vec2::new(right_r.width(), 20.0),
+        );
+        let mut cx_chip = chips_r.left();
+        let chip_font = FontId::proportional(10.5);
+        let chip_bg = if t.dark {
+            Color32::from_white_alpha(20)
+        } else {
+            Color32::from_black_alpha(14)
+        };
+        let mut chip_texts: Vec<String> = Vec::with_capacity(3);
+        if !cur_tags.bpm.trim().is_empty() {
+            chip_texts.push(format!("{} BPM", cur_tags.bpm.trim()));
+        }
+        if !cur_tags.key.trim().is_empty() {
+            chip_texts.push(cur_tags.key.trim().to_string());
+        }
+        if !cur_tags.genre.trim().is_empty() {
+            chip_texts.push(cur_tags.genre.trim().to_string());
+        }
+        for label in &chip_texts {
+            let g = ui
+                .painter()
+                .layout_no_wrap(label.clone(), chip_font.clone(), t.text);
+            let cw = (g.size().x + 12.0).min((chips_r.right() - cx_chip).max(0.0));
+            if cw < 24.0 {
+                break;
+            }
+            let cr = Rect::from_min_size(Pos2::new(cx_chip, chips_r.top() + 1.0), Vec2::new(cw, 18.0));
+            ui.painter().rect_filled(cr, CornerRadius::same(9), chip_bg);
+            paint_clipped_text(
+                ui.painter(),
+                cr.shrink2(Vec2::new(5.0, 0.0)),
+                label,
+                chip_font.clone(),
+                t.text.gamma_multiply(0.88),
+                Align::Center,
+            );
+            cx_chip = cr.right() + 5.0;
+        }
+        let tech_str = snap.tech.resonic_summary();
+        if !tech_str.is_empty() && cx_chip + 30.0 < chips_r.right() {
+            let tech_r = Rect::from_min_max(
+                Pos2::new(cx_chip + if chip_texts.is_empty() { 0.0 } else { 4.0 }, chips_r.top()),
+                chips_r.max,
+            );
+            paint_clipped_text(
+                ui.painter(),
+                tech_r,
+                &tech_str,
+                FontId::proportional(11.0),
+                t.secondary,
+                Align::Min,
+            );
+        }
+        cy += 26.0;
+
+        // Full-Width Sleek Capsule Scrubber Bar (`7px` normal, `9px` hovered) + Elapsed/Total Timestamps
+        let scrub_zone = Rect::from_min_size(
+            Pos2::new(right_r.left(), cy),
+            Vec2::new(right_r.width(), 30.0),
+        );
+        let scrub_resp = ui.interact(
+            scrub_zone,
+            Id::new("os_showcase_scrubber"),
+            egui::Sense::click_and_drag(),
+        );
+        let scrub_hot = scrub_resp.hovered() || scrub_resp.dragged();
+        if scrub_hot {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if (scrub_resp.clicked() || scrub_resp.dragged()) && snap.duration_secs > 0.0 {
+            self.focus_region = FocusRegion::Playbar;
+            if let Some(pos) = scrub_resp.interact_pointer_pos() {
+                let f = ((pos.x - scrub_zone.left()) / scrub_zone.width().max(1.0)).clamp(0.0, 1.0);
+                self.audio.seek(f as f64 * snap.duration_secs);
+            }
+        }
+
+        let bar_h = if scrub_hot { 9.0 } else { 7.0 };
+        let bar_cy = scrub_zone.top() + 8.0;
+        let bar_r = Rect::from_min_max(
+            Pos2::new(scrub_zone.left(), bar_cy - bar_h * 0.5),
+            Pos2::new(scrub_zone.right(), bar_cy + bar_h * 0.5),
+        );
+        let bar_rad = CornerRadius::same((bar_h * 0.5).ceil() as u8);
+        let (played_col, _, head_col) = visualizers::resolve_visualizer_colors(&self.cfg, t);
+        let track_col = if t.dark {
+            Color32::from_white_alpha(28)
+        } else {
+            Color32::from_black_alpha(22)
+        };
+        ui.painter().rect_filled(bar_r, bar_rad, track_col);
+
+        let play_frac = if snap.duration_secs > 0.0 {
+            (snap.position_secs / snap.duration_secs).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        if play_frac > 0.001 {
+            let fw = (bar_r.width() * play_frac).clamp(2.0, bar_r.width());
+            let fill_r = Rect::from_min_size(bar_r.min, Vec2::new(fw, bar_h));
+            ui.painter().rect_filled(fill_r, bar_rad, played_col);
+        }
+        if scrub_hot && snap.duration_secs > 0.0 {
+            let knob_x = bar_r.left() + play_frac * bar_r.width();
+            ui.painter()
+                .circle_filled(Pos2::new(knob_x, bar_cy), bar_h * 0.72, head_col);
+            if let Some(hpos) = scrub_resp.hover_pos() {
+                let hf = ((hpos.x - bar_r.left()) / bar_r.width().max(1.0)).clamp(0.0, 1.0);
+                let ts = format_duration_tenths(hf as f64 * snap.duration_secs);
+                let tip_w = 50.0;
+                let tip_x = (hpos.x - tip_w * 0.5)
+                    .clamp(bar_r.left(), (bar_r.right() - tip_w).max(bar_r.left()));
+                let tip_r = Rect::from_min_size(
+                    Pos2::new(tip_x, bar_r.top() - 22.0),
+                    Vec2::new(tip_w, 18.0),
+                );
+                theme::paint_squircle_filled(
+                    ui.painter(),
+                    tip_r,
+                    5.0,
+                    t.surface.gamma_multiply(0.95),
+                );
+                ui.painter().text(
+                    tip_r.center(),
+                    Align2::CENTER_CENTER,
+                    ts,
+                    FontId::monospace(10.0),
+                    t.text,
+                );
+            }
+        }
+
+        // Crisp elapsed & total timestamps directly beneath left & right ends
+        let ts_y = bar_r.bottom() + 9.0;
+        ui.painter().text(
+            Pos2::new(bar_r.left(), ts_y),
+            Align2::LEFT_CENTER,
+            format_duration_tenths(snap.position_secs),
+            FontId::monospace(11.0),
+            t.secondary,
+        );
+        ui.painter().text(
+            Pos2::new(bar_r.right(), ts_y),
+            Align2::RIGHT_CENTER,
+            format_duration_tenths(snap.duration_secs),
+            FontId::monospace(11.0),
+            t.secondary,
+        );
+
+        // Grouped GPU Liquid Glass Transport Bar right underneath scrubber
+        let transport_h = if two_row_transport { 66.0 } else { 32.0 };
+        let transport_top = (right_r.bottom() - transport_h).max(scrub_zone.bottom() + 4.0);
+        let transport_r = Rect::from_min_max(
+            Pos2::new(right_r.left(), transport_top),
+            right_r.max,
+        );
+        let mut tchild = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(transport_r)
+                .layout(Layout::top_down(Align::Min)),
+        );
+        self.render_transport_controls_inner(&mut tchild, t, snap, 610.0, "showcase");
+
+        if open_tags {
+            self.open_tag_editor(&ctx);
+        }
+        if let Some(p) = detect_bpm_target {
+            self.spawn_bg_analyze(vec![p], &ctx);
         }
     }
 
@@ -4199,10 +5057,11 @@ impl OpenSoundApp {
             },
         );
         if let Some(ref tex) = self.active_cover_tex {
-            child.painter().image(
-                tex.id(),
-                art_r.shrink(1.0),
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            theme::paint_squircle_image(
+                child.painter(),
+                art_r.shrink(0.5),
+                8.5,
+                tex,
                 Color32::WHITE,
             );
         } else {
@@ -4438,10 +5297,34 @@ impl OpenSoundApp {
         let col_order = (34.0 * zoom.sqrt()).clamp(30.0, 44.0);
         let col_size = if show_size { 68.0 } else { 0.0 };
         let col_dur = 62.0;
-        let col_bpm = if show_title_bpm { 78.0 } else { 0.0 };
+        let editing_bpm_key = self.inline_rename.as_ref().is_some_and(|ir| {
+            matches!(ir.active_field, InlineEditField::Bpm | InlineEditField::Key)
+        });
+        let col_bpm = if show_title_bpm {
+            if editing_bpm_key { 108.0 } else { 78.0 }
+        } else {
+            0.0
+        };
         let col_mod = if show_modified { 126.0 } else { 0.0 };
         let fixed_sum = col_order + col_size + col_dur + col_bpm + col_mod;
         let flex_w = (total_w - fixed_sum).max(100.0);
+
+        // Track currently visible editable columns in exact Tab order (skipping hidden narrow columns!)
+        let mut vis_edit_fields = vec![InlineEditField::FileName];
+        if show_title_bpm {
+            vis_edit_fields.push(InlineEditField::Title);
+        }
+        if show_artist {
+            vis_edit_fields.push(InlineEditField::Artist);
+        }
+        if show_album {
+            vis_edit_fields.push(InlineEditField::Album);
+        }
+        if show_title_bpm {
+            vis_edit_fields.push(InlineEditField::Bpm);
+            vis_edit_fields.push(InlineEditField::Key);
+        }
+        self.last_visible_edit_fields = vis_edit_fields;
 
         let (col_name, col_title, col_artist, col_album) =
             match (show_title_bpm, show_artist, show_album) {
@@ -4531,12 +5414,24 @@ impl OpenSoundApp {
                         Rect::from_min_max(Pos2::new(cr.left() + lpad, cr.top()), cr.max)
                     }
                 };
+                let active_inline_col = self.inline_rename.as_ref().is_some_and(|ir| match lbl {
+                    "File Name" => ir.active_field == InlineEditField::FileName,
+                    "Title" => ir.active_field == InlineEditField::Title,
+                    "Artist" => ir.active_field == InlineEditField::Artist,
+                    "Album" => ir.active_field == InlineEditField::Album,
+                    "BPM / Key" => {
+                        matches!(ir.active_field, InlineEditField::Bpm | InlineEditField::Key)
+                    }
+                    _ => false,
+                });
                 paint_clipped_text(
                     ui.painter(),
                     inner_cr,
                     &text,
                     FontId::proportional(11.5),
-                    if sc == Some(self.sort_col) {
+                    if active_inline_col {
+                        t.accent
+                    } else if sc == Some(self.sort_col) {
                         t.text
                     } else {
                         t.secondary
@@ -4569,7 +5464,7 @@ impl OpenSoundApp {
         let mut open_tags = false;
         let mut open_ren = false;
         let mut trigger_inline_ren = false;
-        let mut inline_clicked_item: Option<(usize, usize)> = None;
+        let mut inline_clicked_item: Option<(usize, InlineEditField, Option<usize>)> = None;
         let mut commit_inline_outside = false;
         let mut reveal_path: Option<PathBuf> = None;
         let mut detect_bpm_paths: Option<Vec<PathBuf>> = None;
@@ -4761,19 +5656,40 @@ impl OpenSoundApp {
                                 .as_ref()
                                 .and_then(|ir| ir.index_of_path(&sd_path));
                             if let (Some(ri), Some(ref ir)) = (rename_idx, self.inline_rename.as_ref()) {
-                                let clicked_cur = inline_rename::paint_inline_rename_field(
-                                    ui.painter(),
-                                    name_r,
-                                    &ir.items[ri],
-                                    ir.is_item_active(ri),
-                                    ir.last_edit_at,
-                                    name_font_sz,
-                                    t,
-                                    inline_click_pos,
-                                );
-                                if let Some(cur) = clicked_cur {
-                                    clicked_inside_inline_field = true;
-                                    inline_clicked_item = Some((ri, cur));
+                                let fn_field = InlineEditField::FileName;
+                                if ir.active_field == fn_field {
+                                    let clicked_cur = inline_rename::paint_inline_rename_field(
+                                        ui.painter(),
+                                        name_r,
+                                        ir.items[ri].field(fn_field),
+                                        fn_field.placeholder(),
+                                        ir.is_item_active(ri),
+                                        ir.last_edit_at,
+                                        name_font_sz,
+                                        t,
+                                        inline_click_pos,
+                                    );
+                                    if let Some(cur) = clicked_cur {
+                                        clicked_inside_inline_field = true;
+                                        inline_clicked_item = Some((ri, fn_field, Some(cur)));
+                                    }
+                                } else {
+                                    let staged = ir.items[ri].text(fn_field);
+                                    let dirty = ir.items[ri].is_dirty(fn_field);
+                                    paint_clipped_text(
+                                        ui.painter(),
+                                        name_r,
+                                        if staged.is_empty() { &sd_name } else { staged },
+                                        FontId::proportional(name_font_sz),
+                                        if dirty { t.accent } else { t.text },
+                                        Align::Min,
+                                    );
+                                    if let Some(pos) = inline_click_pos {
+                                        if name_r.contains(pos) {
+                                            clicked_inside_inline_field = true;
+                                            inline_clicked_item = Some((ri, fn_field, None));
+                                        }
+                                    }
                                 }
                             } else {
                                 paint_clipped_text(
@@ -5007,7 +5923,7 @@ impl OpenSoundApp {
                             }
                             x += col_order;
 
-                            // Col 1: File Name OR Live Multi-Cursor Inline Rename Field!
+                            // Col 1: File Name OR Live Multi-Cursor Inline Edit Field (or staged accent preview!)
                             let name_r = Rect::from_min_size(
                                 Pos2::new(x + 4.0, r.top()),
                                 Vec2::new((col_name - 8.0).max(40.0), row_h),
@@ -5017,19 +5933,40 @@ impl OpenSoundApp {
                                 .as_ref()
                                 .and_then(|ir| ir.index_of_path(&path_c));
                             if let (Some(ri), Some(ref ir)) = (rename_idx, self.inline_rename.as_ref()) {
-                                let clicked_cur = inline_rename::paint_inline_rename_field(
-                                    ui.painter(),
-                                    name_r,
-                                    &ir.items[ri],
-                                    ir.is_item_active(ri),
-                                    ir.last_edit_at,
-                                    name_font_sz,
-                                    t,
-                                    inline_click_pos,
-                                );
-                                if let Some(cur) = clicked_cur {
-                                    clicked_inside_inline_field = true;
-                                    inline_clicked_item = Some((ri, cur));
+                                let f = InlineEditField::FileName;
+                                if ir.active_field == f {
+                                    let clicked_cur = inline_rename::paint_inline_rename_field(
+                                        ui.painter(),
+                                        name_r,
+                                        ir.items[ri].field(f),
+                                        f.placeholder(),
+                                        ir.is_item_active(ri),
+                                        ir.last_edit_at,
+                                        name_font_sz,
+                                        t,
+                                        inline_click_pos,
+                                    );
+                                    if let Some(cur) = clicked_cur {
+                                        clicked_inside_inline_field = true;
+                                        inline_clicked_item = Some((ri, f, Some(cur)));
+                                    }
+                                } else {
+                                    let staged = ir.items[ri].text(f);
+                                    let dirty = ir.items[ri].is_dirty(f);
+                                    paint_clipped_text(
+                                        ui.painter(),
+                                        name_r,
+                                        staged,
+                                        FontId::proportional(name_font_sz),
+                                        if dirty { t.accent } else { txt_col },
+                                        Align::Min,
+                                    );
+                                    if let Some(pos) = inline_click_pos {
+                                        if name_r.contains(pos) {
+                                            clicked_inside_inline_field = true;
+                                            inline_clicked_item = Some((ri, f, None));
+                                        }
+                                    }
                                 }
                             } else {
                                 paint_clipped_text(
@@ -5077,90 +6014,387 @@ impl OpenSoundApp {
                             x += col_dur;
 
                             if show_title_bpm {
-                                let title_s = if tr.tags.title.is_empty() {
-                                    "—"
-                                } else {
-                                    &tr.tags.title
-                                };
-                                paint_clipped_text(
-                                    ui.painter(),
-                                    Rect::from_min_size(
-                                        Pos2::new(x + 10.0, r.top()),
-                                        Vec2::new((col_title - 14.0).max(20.0), row_h),
-                                    ),
-                                    title_s,
-                                    FontId::proportional(meta_font_sz + 0.5),
-                                    if tr.tags.title.is_empty() {
-                                        t.disabled
-                                    } else {
-                                        txt_col
-                                    },
-                                    Align::Min,
+                                let cell_r = Rect::from_min_size(
+                                    Pos2::new(x + 10.0, r.top()),
+                                    Vec2::new((col_title - 14.0).max(20.0), row_h),
                                 );
+                                let f = InlineEditField::Title;
+                                if let (Some(ri), Some(ref ir)) =
+                                    (rename_idx, self.inline_rename.as_ref())
+                                {
+                                    if ir.active_field == f {
+                                        let clicked_cur = inline_rename::paint_inline_rename_field(
+                                            ui.painter(),
+                                            cell_r,
+                                            ir.items[ri].field(f),
+                                            f.placeholder(),
+                                            ir.is_item_active(ri),
+                                            ir.last_edit_at,
+                                            meta_font_sz + 0.5,
+                                            t,
+                                            inline_click_pos,
+                                        );
+                                        if let Some(cur) = clicked_cur {
+                                            clicked_inside_inline_field = true;
+                                            inline_clicked_item = Some((ri, f, Some(cur)));
+                                        }
+                                    } else {
+                                        let staged = ir.items[ri].text(f);
+                                        let dirty = ir.items[ri].is_dirty(f);
+                                        let disp = if staged.is_empty() { "—" } else { staged };
+                                        let col = if dirty {
+                                            if staged.is_empty() {
+                                                t.accent.gamma_multiply(0.65)
+                                            } else {
+                                                t.accent
+                                            }
+                                        } else if staged.is_empty() {
+                                            t.disabled
+                                        } else {
+                                            txt_col
+                                        };
+                                        paint_clipped_text(
+                                            ui.painter(),
+                                            cell_r,
+                                            disp,
+                                            FontId::proportional(meta_font_sz + 0.5),
+                                            col,
+                                            Align::Min,
+                                        );
+                                        if let Some(pos) = inline_click_pos {
+                                            if cell_r.contains(pos) {
+                                                clicked_inside_inline_field = true;
+                                                inline_clicked_item = Some((ri, f, None));
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    let title_s = if tr.tags.title.is_empty() {
+                                        "—"
+                                    } else {
+                                        &tr.tags.title
+                                    };
+                                    paint_clipped_text(
+                                        ui.painter(),
+                                        cell_r,
+                                        title_s,
+                                        FontId::proportional(meta_font_sz + 0.5),
+                                        if tr.tags.title.is_empty() {
+                                            t.disabled
+                                        } else {
+                                            txt_col
+                                        },
+                                        Align::Min,
+                                    );
+                                }
                                 x += col_title;
                             }
 
                             if show_artist {
-                                let art_s = if tr.tags.artist.is_empty() {
-                                    "—"
-                                } else {
-                                    &tr.tags.artist
-                                };
-                                paint_clipped_text(
-                                    ui.painter(),
-                                    Rect::from_min_size(
-                                        Pos2::new(x + 5.0, r.top()),
-                                        Vec2::new((col_artist - 8.0).max(20.0), row_h),
-                                    ),
-                                    art_s,
-                                    FontId::proportional(meta_font_sz + 0.5),
-                                    if tr.tags.artist.is_empty() {
-                                        t.disabled
-                                    } else {
-                                        txt_col
-                                    },
-                                    Align::Min,
+                                let cell_r = Rect::from_min_size(
+                                    Pos2::new(x + 5.0, r.top()),
+                                    Vec2::new((col_artist - 8.0).max(20.0), row_h),
                                 );
+                                let f = InlineEditField::Artist;
+                                if let (Some(ri), Some(ref ir)) =
+                                    (rename_idx, self.inline_rename.as_ref())
+                                {
+                                    if ir.active_field == f {
+                                        let clicked_cur = inline_rename::paint_inline_rename_field(
+                                            ui.painter(),
+                                            cell_r,
+                                            ir.items[ri].field(f),
+                                            f.placeholder(),
+                                            ir.is_item_active(ri),
+                                            ir.last_edit_at,
+                                            meta_font_sz + 0.5,
+                                            t,
+                                            inline_click_pos,
+                                        );
+                                        if let Some(cur) = clicked_cur {
+                                            clicked_inside_inline_field = true;
+                                            inline_clicked_item = Some((ri, f, Some(cur)));
+                                        }
+                                    } else {
+                                        let staged = ir.items[ri].text(f);
+                                        let dirty = ir.items[ri].is_dirty(f);
+                                        let disp = if staged.is_empty() { "—" } else { staged };
+                                        let col = if dirty {
+                                            if staged.is_empty() {
+                                                t.accent.gamma_multiply(0.65)
+                                            } else {
+                                                t.accent
+                                            }
+                                        } else if staged.is_empty() {
+                                            t.disabled
+                                        } else {
+                                            txt_col
+                                        };
+                                        paint_clipped_text(
+                                            ui.painter(),
+                                            cell_r,
+                                            disp,
+                                            FontId::proportional(meta_font_sz + 0.5),
+                                            col,
+                                            Align::Min,
+                                        );
+                                        if let Some(pos) = inline_click_pos {
+                                            if cell_r.contains(pos) {
+                                                clicked_inside_inline_field = true;
+                                                inline_clicked_item = Some((ri, f, None));
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    let art_s = if tr.tags.artist.is_empty() {
+                                        "—"
+                                    } else {
+                                        &tr.tags.artist
+                                    };
+                                    paint_clipped_text(
+                                        ui.painter(),
+                                        cell_r,
+                                        art_s,
+                                        FontId::proportional(meta_font_sz + 0.5),
+                                        if tr.tags.artist.is_empty() {
+                                            t.disabled
+                                        } else {
+                                            txt_col
+                                        },
+                                        Align::Min,
+                                    );
+                                }
                                 x += col_artist;
                             }
 
                             if show_album {
-                                let alb_s = if tr.tags.album.is_empty() {
-                                    "—"
-                                } else {
-                                    &tr.tags.album
-                                };
-                                paint_clipped_text(
-                                    ui.painter(),
-                                    Rect::from_min_size(
-                                        Pos2::new(x + 5.0, r.top()),
-                                        Vec2::new((col_album - 8.0).max(20.0), row_h),
-                                    ),
-                                    alb_s,
-                                    FontId::proportional(meta_font_sz + 0.5),
-                                    if tr.tags.album.is_empty() {
-                                        t.disabled
-                                    } else {
-                                        sub_col
-                                    },
-                                    Align::Min,
+                                let cell_r = Rect::from_min_size(
+                                    Pos2::new(x + 5.0, r.top()),
+                                    Vec2::new((col_album - 8.0).max(20.0), row_h),
                                 );
+                                let f = InlineEditField::Album;
+                                if let (Some(ri), Some(ref ir)) =
+                                    (rename_idx, self.inline_rename.as_ref())
+                                {
+                                    if ir.active_field == f {
+                                        let clicked_cur = inline_rename::paint_inline_rename_field(
+                                            ui.painter(),
+                                            cell_r,
+                                            ir.items[ri].field(f),
+                                            f.placeholder(),
+                                            ir.is_item_active(ri),
+                                            ir.last_edit_at,
+                                            meta_font_sz + 0.5,
+                                            t,
+                                            inline_click_pos,
+                                        );
+                                        if let Some(cur) = clicked_cur {
+                                            clicked_inside_inline_field = true;
+                                            inline_clicked_item = Some((ri, f, Some(cur)));
+                                        }
+                                    } else {
+                                        let staged = ir.items[ri].text(f);
+                                        let dirty = ir.items[ri].is_dirty(f);
+                                        let disp = if staged.is_empty() { "—" } else { staged };
+                                        let col = if dirty {
+                                            if staged.is_empty() {
+                                                t.accent.gamma_multiply(0.65)
+                                            } else {
+                                                t.accent
+                                            }
+                                        } else if staged.is_empty() {
+                                            t.disabled
+                                        } else {
+                                            sub_col
+                                        };
+                                        paint_clipped_text(
+                                            ui.painter(),
+                                            cell_r,
+                                            disp,
+                                            FontId::proportional(meta_font_sz + 0.5),
+                                            col,
+                                            Align::Min,
+                                        );
+                                        if let Some(pos) = inline_click_pos {
+                                            if cell_r.contains(pos) {
+                                                clicked_inside_inline_field = true;
+                                                inline_clicked_item = Some((ri, f, None));
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    let alb_s = if tr.tags.album.is_empty() {
+                                        "—"
+                                    } else {
+                                        &tr.tags.album
+                                    };
+                                    paint_clipped_text(
+                                        ui.painter(),
+                                        cell_r,
+                                        alb_s,
+                                        FontId::proportional(meta_font_sz + 0.5),
+                                        if tr.tags.album.is_empty() {
+                                            t.disabled
+                                        } else {
+                                            sub_col
+                                        },
+                                        Align::Min,
+                                    );
+                                }
                                 x += col_album;
                             }
 
                             if show_title_bpm {
-                                let bk = format_bpm_key(&tr.tags.bpm, &tr.tags.key);
-                                paint_clipped_text(
-                                    ui.painter(),
-                                    Rect::from_min_size(
-                                        Pos2::new(x, r.top()),
-                                        Vec2::new(col_bpm - 6.0, row_h),
-                                    ),
-                                    &bk,
-                                    FontId::proportional(meta_font_sz),
-                                    if bk == "—" { t.disabled } else { sub_col },
-                                    Align::Max,
+                                let bk_r = Rect::from_min_size(
+                                    Pos2::new(x + 2.0, r.top()),
+                                    Vec2::new((col_bpm - 8.0).max(24.0), row_h),
                                 );
+                                if let (Some(ri), Some(ref ir)) =
+                                    (rename_idx, self.inline_rename.as_ref())
+                                {
+                                    let half_w = ((bk_r.width() - 3.0) * 0.5).max(16.0);
+                                    let bpm_r = Rect::from_min_size(
+                                        bk_r.min,
+                                        Vec2::new(half_w, row_h),
+                                    );
+                                    let key_r = Rect::from_min_max(
+                                        Pos2::new(bpm_r.right() + 3.0, bk_r.top()),
+                                        bk_r.max,
+                                    );
+
+                                    if matches!(
+                                        ir.active_field,
+                                        InlineEditField::Bpm | InlineEditField::Key
+                                    ) {
+                                        // Split cleanly into BPM (left) + Key (right) sub-boxes
+                                        if ir.active_field == InlineEditField::Bpm {
+                                            if let Some(cur) =
+                                                inline_rename::paint_inline_rename_field(
+                                                    ui.painter(),
+                                                    bpm_r,
+                                                    ir.items[ri].field(InlineEditField::Bpm),
+                                                    InlineEditField::Bpm.placeholder(),
+                                                    ir.is_item_active(ri),
+                                                    ir.last_edit_at,
+                                                    meta_font_sz,
+                                                    t,
+                                                    inline_click_pos,
+                                                )
+                                            {
+                                                clicked_inside_inline_field = true;
+                                                inline_clicked_item =
+                                                    Some((ri, InlineEditField::Bpm, Some(cur)));
+                                            }
+                                            let key_txt = ir.items[ri].text(InlineEditField::Key);
+                                            let key_dirty =
+                                                ir.items[ri].is_dirty(InlineEditField::Key);
+                                            paint_clipped_text(
+                                                ui.painter(),
+                                                key_r,
+                                                if key_txt.is_empty() { "Key" } else { key_txt },
+                                                FontId::proportional(meta_font_sz),
+                                                if key_dirty {
+                                                    t.accent
+                                                } else if key_txt.is_empty() {
+                                                    t.disabled
+                                                } else {
+                                                    sub_col
+                                                },
+                                                Align::Center,
+                                            );
+                                            if let Some(pos) = inline_click_pos {
+                                                if key_r.contains(pos) {
+                                                    clicked_inside_inline_field = true;
+                                                    inline_clicked_item =
+                                                        Some((ri, InlineEditField::Key, None));
+                                                }
+                                            }
+                                        } else {
+                                            let bpm_txt = ir.items[ri].text(InlineEditField::Bpm);
+                                            let bpm_dirty =
+                                                ir.items[ri].is_dirty(InlineEditField::Bpm);
+                                            paint_clipped_text(
+                                                ui.painter(),
+                                                bpm_r,
+                                                if bpm_txt.is_empty() { "BPM" } else { bpm_txt },
+                                                FontId::proportional(meta_font_sz),
+                                                if bpm_dirty {
+                                                    t.accent
+                                                } else if bpm_txt.is_empty() {
+                                                    t.disabled
+                                                } else {
+                                                    sub_col
+                                                },
+                                                Align::Center,
+                                            );
+                                            if let Some(pos) = inline_click_pos {
+                                                if bpm_r.contains(pos) {
+                                                    clicked_inside_inline_field = true;
+                                                    inline_clicked_item =
+                                                        Some((ri, InlineEditField::Bpm, None));
+                                                }
+                                            }
+                                            if let Some(cur) =
+                                                inline_rename::paint_inline_rename_field(
+                                                    ui.painter(),
+                                                    key_r,
+                                                    ir.items[ri].field(InlineEditField::Key),
+                                                    InlineEditField::Key.placeholder(),
+                                                    ir.is_item_active(ri),
+                                                    ir.last_edit_at,
+                                                    meta_font_sz,
+                                                    t,
+                                                    inline_click_pos,
+                                                )
+                                            {
+                                                clicked_inside_inline_field = true;
+                                                inline_clicked_item =
+                                                    Some((ri, InlineEditField::Key, Some(cur)));
+                                            }
+                                        }
+                                    } else {
+                                        let staged_bpm = ir.items[ri].text(InlineEditField::Bpm);
+                                        let staged_key = ir.items[ri].text(InlineEditField::Key);
+                                        let any_dirty = ir.items[ri].is_dirty(InlineEditField::Bpm)
+                                            || ir.items[ri].is_dirty(InlineEditField::Key);
+                                        let bk = format_bpm_key(staged_bpm, staged_key);
+                                        paint_clipped_text(
+                                            ui.painter(),
+                                            bk_r,
+                                            &bk,
+                                            FontId::proportional(meta_font_sz),
+                                            if any_dirty {
+                                                t.accent
+                                            } else if bk == "—" {
+                                                t.disabled
+                                            } else {
+                                                sub_col
+                                            },
+                                            Align::Max,
+                                        );
+                                        if let Some(pos) = inline_click_pos {
+                                            if bk_r.contains(pos) {
+                                                clicked_inside_inline_field = true;
+                                                let target_f = if pos.x < bk_r.center().x {
+                                                    InlineEditField::Bpm
+                                                } else {
+                                                    InlineEditField::Key
+                                                };
+                                                inline_clicked_item = Some((ri, target_f, None));
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    let bk = format_bpm_key(&tr.tags.bpm, &tr.tags.key);
+                                    paint_clipped_text(
+                                        ui.painter(),
+                                        bk_r,
+                                        &bk,
+                                        FontId::proportional(meta_font_sz),
+                                        if bk == "—" { t.disabled } else { sub_col },
+                                        Align::Max,
+                                    );
+                                }
                                 x += col_bpm;
                             }
 
@@ -5352,13 +6586,19 @@ impl OpenSoundApp {
 
         self.list_viewport_rect = sc.inner_rect;
 
-        // Inline rename click handling (focus clicked item or commit when clicking outside!)
-        if let Some((ri, cur)) = inline_clicked_item {
+        // Inline multi-field click handling (focus clicked item/column or commit when clicking outside!)
+        if let Some((ri, field, cur_opt)) = inline_clicked_item {
             if let Some(ref mut st) = self.inline_rename {
-                st.focused_single = Some(ri);
-                if let Some(it) = st.items.get_mut(ri) {
-                    it.cursor = cur.min(it.char_len());
-                    it.anchor = it.cursor;
+                if st.active_field != field {
+                    st.switch_to_field(field);
+                }
+                if let Some(cur) = cur_opt {
+                    st.focused_single = Some(ri);
+                    if let Some(it) = st.items.get_mut(ri) {
+                        let b = it.field_mut(field);
+                        b.cursor = cur.min(b.char_len());
+                        b.anchor = b.cursor;
+                    }
                 }
                 st.last_edit_at = Instant::now();
             }
@@ -5709,7 +6949,7 @@ impl OpenSoundApp {
                     if vresp.clicked() {
                         cycle_vis_pos = true;
                     }
-                    vresp.on_hover_text("Cycle Visualizer Layout: Top → Bottom → Compact Playbar");
+                    vresp.on_hover_text("Cycle Visualizer Layout: Top → Bottom → Cover → Compact");
 
                     // Settings gear icon trigger
                     let (sr, sresp) =
