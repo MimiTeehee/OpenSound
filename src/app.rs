@@ -266,6 +266,8 @@ pub struct OpenSoundApp {
     // First-class sidebar tabs (`Music` | `Convert`) + focus region (`Explorer` | `Playbar`)
     active_tab: MainTab,
     focus_region: FocusRegion,
+    effective_vis_pos: VisualizerPosition,
+    auto_compact_active: bool,
     studio_state: MediaStudioState,
 
     // Native Win32 OLE drag, internal drop targets, & OpenExplorer rubber-band marquee
@@ -370,6 +372,7 @@ impl OpenSoundApp {
             genius_api_token: cfg.genius_api_token.clone(),
         });
 
+        let initial_vis_pos = cfg.visualizer_position;
         let mut app = Self {
             cfg,
             cfg_dirty_at: None,
@@ -405,6 +408,8 @@ impl OpenSoundApp {
             active_cover_tex: None,
             active_tab: MainTab::Music,
             focus_region: FocusRegion::Explorer,
+            effective_vis_pos: initial_vis_pos,
+            auto_compact_active: false,
             studio_state,
             pending_drag: None,
             drop_targets: Vec::new(),
@@ -2566,6 +2571,17 @@ impl eframe::App for OpenSoundApp {
                     }
 
                     MainTab::Music => {
+                        let pane_size = ui.max_rect().size();
+                        let (eff_pos, is_auto_compact) = compute_effective_visualizer_position(
+                            self.cfg.visualizer_position,
+                            self.cfg.visualizer_stack.len(),
+                            pane_size.x,
+                            pane_size.y,
+                            self.auto_compact_active,
+                        );
+                        self.effective_vis_pos = eff_pos;
+                        self.auto_compact_active = is_auto_compact;
+
                         // A. Seamless Top Breadcrumb & Navigation Bar ALWAYS AT VERY TOP!
                         self.render_address_bar(
                             ui,
@@ -2575,7 +2591,7 @@ impl eframe::App for OpenSoundApp {
                             &to_phys,
                         );
 
-                        match self.cfg.visualizer_position {
+                        match eff_pos {
                             VisualizerPosition::Top => {
                                 // B. Track Title Header (clock inside visualizer)
                                 self.render_track_header(ui, &t, &snap, &mut drag_zones, &to_phys);
@@ -3988,7 +4004,7 @@ impl OpenSoundApp {
         if resp.clicked() {
             self.focus_region = FocusRegion::Playbar;
         }
-        if self.cfg.visualizer_position == VisualizerPosition::Top {
+        if self.effective_vis_pos == VisualizerPosition::Top {
             drag_zones
                 .drag_rects
                 .push(to_phys(hdr_r.shrink2(Vec2::new(0.0, 2.0))));
@@ -5186,7 +5202,7 @@ impl OpenSoundApp {
         let card_top = (card_bottom - bar_h).max(slot_r.top() + 2.0);
         let card_r = Rect::from_min_max(
             Pos2::new(slot_r.left() + pad_x, card_top),
-            Pos2::new((slot_r.right() - pad_x).max(slot_r.left() + 260.0), card_bottom),
+            Pos2::new((slot_r.right() - pad_x).max(slot_r.left() + 240.0), card_bottom),
         );
         self.last_waveform_rect = card_r;
 
@@ -5214,6 +5230,13 @@ impl OpenSoundApp {
                     .strong()
                     .color(t.secondary),
             );
+            if self.auto_compact_active {
+                ui.label(
+                    RichText::new("Auto-compact (small window)")
+                        .size(10.5)
+                        .color(t.secondary.gamma_multiply(0.85)),
+                );
+            }
             for &pos in VisualizerPosition::ALL {
                 let sel = self.cfg.visualizer_position == pos;
                 let lbl = if sel {
@@ -5256,40 +5279,43 @@ impl OpenSoundApp {
                 .max_rect(inner)
                 .layout(Layout::left_to_right(Align::Center)),
         );
-        child.spacing_mut().item_spacing.x = 8.0;
+        child.spacing_mut().item_spacing.x = if card_r.width() < 400.0 { 6.0 } else { 8.0 };
 
-        // 1. Embedded cover art squircle thumbnail
-        let (art_r, _) = child.allocate_exact_size(Vec2::splat(42.0), egui::Sense::hover());
-        theme::paint_squircle_filled(
-            child.painter(),
-            art_r,
-            9.0,
-            if t.dark {
-                Color32::from_white_alpha(18)
-            } else {
-                Color32::from_black_alpha(14)
-            },
-        );
-        if let Some(ref tex) = self.active_cover_tex {
-            theme::paint_squircle_image(
+        // 1. Embedded cover art squircle thumbnail (collapses cleanly on ultra-narrow windows)
+        if card_r.width() >= 360.0 {
+            let (art_r, _) = child.allocate_exact_size(Vec2::splat(42.0), egui::Sense::hover());
+            theme::paint_squircle_filled(
                 child.painter(),
-                art_r.shrink(0.5),
-                8.5,
-                tex,
-                Color32::WHITE,
-            );
-        } else {
-            theme::draw_sf(
-                child.painter(),
-                SfSymbol::MusicNote,
                 art_r,
-                18.0,
-                t.secondary,
+                9.0,
+                if t.dark {
+                    Color32::from_white_alpha(18)
+                } else {
+                    Color32::from_black_alpha(14)
+                },
             );
+            if let Some(ref tex) = self.active_cover_tex {
+                theme::paint_squircle_image(
+                    child.painter(),
+                    art_r.shrink(0.5),
+                    8.5,
+                    tex,
+                    Color32::WHITE,
+                );
+            } else {
+                theme::draw_sf(
+                    child.painter(),
+                    SfSymbol::MusicNote,
+                    art_r,
+                    18.0,
+                    t.secondary,
+                );
+            }
         }
 
         // 2. Track title + tech subtitle
-        let title_w = (card_r.width() * 0.24).clamp(100.0, 220.0);
+        let min_title_w = if card_r.width() < 420.0 { 72.0 } else { 100.0 };
+        let title_w = (card_r.width() * 0.24).clamp(min_title_w, 220.0);
         let (meta_r, _) =
             child.allocate_exact_size(Vec2::new(title_w, 40.0), egui::Sense::hover());
         let (track_name, sub) = if let Some(ref p) = snap.path {
@@ -5407,60 +5433,64 @@ impl OpenSoundApp {
         }
 
         // 4. Smooth capsule progress scrubber with inline `0:03 / 2:56`
-        let show_vol = card_r.width() >= 640.0;
+        let show_vol = card_r.width() >= 600.0;
         let vol_w = if card_r.width() >= 780.0 { 136.0 } else { 96.0 };
-        let scrub_w = (child.available_width() - if show_vol { vol_w + 16.0 } else { 8.0 }).max(80.0);
-        let (scrub_slot, scrub_resp) =
-            child.allocate_exact_size(Vec2::new(scrub_w, 34.0), egui::Sense::click_and_drag());
-        let bar_r = Rect::from_min_max(
-            Pos2::new(scrub_slot.left(), scrub_slot.center().y - 3.5),
-            Pos2::new(scrub_slot.right(), scrub_slot.center().y + 3.5),
-        );
-        if (scrub_resp.clicked() || scrub_resp.dragged()) && snap.duration_secs > 0.0 {
-            self.focus_region = FocusRegion::Playbar;
-            if let Some(pos) = scrub_resp.interact_pointer_pos() {
-                let frac = ((pos.x - bar_r.left()) / bar_r.width().max(1.0)).clamp(0.0, 1.0);
-                self.audio.seek(frac as f64 * snap.duration_secs);
+        let avail_scrub = (child.available_width() - if show_vol { vol_w + 14.0 } else { 4.0 }).max(0.0);
+        if avail_scrub >= 34.0 {
+            let (scrub_slot, scrub_resp) =
+                child.allocate_exact_size(Vec2::new(avail_scrub, 34.0), egui::Sense::click_and_drag());
+            let bar_r = Rect::from_min_max(
+                Pos2::new(scrub_slot.left(), scrub_slot.center().y - 3.5),
+                Pos2::new(scrub_slot.right(), scrub_slot.center().y + 3.5),
+            );
+            if (scrub_resp.clicked() || scrub_resp.dragged()) && snap.duration_secs > 0.0 {
+                self.focus_region = FocusRegion::Playbar;
+                if let Some(pos) = scrub_resp.interact_pointer_pos() {
+                    let frac = ((pos.x - bar_r.left()) / bar_r.width().max(1.0)).clamp(0.0, 1.0);
+                    self.audio.seek(frac as f64 * snap.duration_secs);
+                }
+            }
+            let frac = if snap.duration_secs > 0.0 {
+                (snap.position_secs / snap.duration_secs).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            let (played_col, _, _) = visualizers::resolve_visualizer_colors(&self.cfg, t);
+            child.painter().rect_filled(
+                bar_r,
+                CornerRadius::same(4),
+                if t.dark {
+                    Color32::from_white_alpha(24)
+                } else {
+                    Color32::from_black_alpha(22)
+                },
+            );
+            if frac > 0.002 {
+                let fw = (bar_r.width() * frac).max(6.0).min(bar_r.width());
+                child.painter().rect_filled(
+                    Rect::from_min_size(bar_r.min, Vec2::new(fw, bar_r.height())),
+                    CornerRadius::same(4),
+                    played_col,
+                );
+            }
+            if avail_scrub >= 64.0 {
+                // Inline compact timestamps below scrubber
+                child.painter().text(
+                    Pos2::new(bar_r.left(), bar_r.bottom() + 7.5),
+                    Align2::LEFT_CENTER,
+                    format_duration_short(snap.position_secs),
+                    FontId::monospace(9.5),
+                    t.secondary,
+                );
+                child.painter().text(
+                    Pos2::new(bar_r.right(), bar_r.bottom() + 7.5),
+                    Align2::RIGHT_CENTER,
+                    format_duration_short(snap.duration_secs),
+                    FontId::monospace(9.5),
+                    t.secondary,
+                );
             }
         }
-        let frac = if snap.duration_secs > 0.0 {
-            (snap.position_secs / snap.duration_secs).clamp(0.0, 1.0) as f32
-        } else {
-            0.0
-        };
-        let (played_col, _, _) = visualizers::resolve_visualizer_colors(&self.cfg, t);
-        child.painter().rect_filled(
-            bar_r,
-            CornerRadius::same(4),
-            if t.dark {
-                Color32::from_white_alpha(24)
-            } else {
-                Color32::from_black_alpha(22)
-            },
-        );
-        if frac > 0.002 {
-            let fw = (bar_r.width() * frac).max(6.0);
-            child.painter().rect_filled(
-                Rect::from_min_size(bar_r.min, Vec2::new(fw, bar_r.height())),
-                CornerRadius::same(4),
-                played_col,
-            );
-        }
-        // Inline compact timestamps below scrubber
-        child.painter().text(
-            Pos2::new(bar_r.left(), bar_r.bottom() + 7.5),
-            Align2::LEFT_CENTER,
-            format_duration_short(snap.position_secs),
-            FontId::monospace(9.5),
-            t.secondary,
-        );
-        child.painter().text(
-            Pos2::new(bar_r.right(), bar_r.bottom() + 7.5),
-            Align2::RIGHT_CENTER,
-            format_duration_short(snap.duration_secs),
-            FontId::monospace(9.5),
-            t.secondary,
-        );
 
         // 5. Right Tahoe Volume Pill
         if show_vol {
@@ -6962,7 +6992,7 @@ impl OpenSoundApp {
         let side_inset = 10.0f32;
         // Align 0px flush with left sidebar bottom (`bottom - 8.0`) in Top & Showcase modes!
         let bot_inset = if matches!(
-            self.cfg.visualizer_position,
+            self.effective_vis_pos,
             VisualizerPosition::Bottom | VisualizerPosition::Hidden
         ) {
             10.0f32
@@ -7006,7 +7036,15 @@ impl OpenSoundApp {
         };
 
         let zoom_str = format!("{:.0}%", self.cfg.content_zoom * 100.0);
-        let vis_pos_lbl = self.cfg.visualizer_position.short_label();
+        let vis_pos_lbl = self.effective_vis_pos.short_label();
+        let vis_pos_hover = if self.auto_compact_active {
+            format!(
+                "Auto-compact (small window · saved: {}) · Click to cycle layout",
+                self.cfg.visualizer_position.label()
+            )
+        } else {
+            "Cycle Visualizer Layout: Top → Bottom → Cover → Compact".to_string()
+        };
         let mut reset_zoom = false;
         let mut cycle_vis_pos = false;
         let mut open_settings = false;
@@ -7056,9 +7094,8 @@ impl OpenSoundApp {
                         );
                     }
 
-                    // Optional centered floating Filter pill in Compact Playbar mode (where transport bar is hidden)
-                    let show_hidden_filter = self.cfg.visualizer_position
-                        == VisualizerPosition::Hidden
+                    // Optional centered floating Filter pill in Compact Playbar mode (manual or auto-compact)
+                    let show_hidden_filter = self.effective_vis_pos == VisualizerPosition::Hidden
                         && (!self.filter_text.is_empty()
                             || self.focus_filter_req != FilterFocusReq::None);
                     let mut filter_play_first: Option<PathBuf> = None;
@@ -7303,7 +7340,7 @@ impl OpenSoundApp {
                     if vresp.clicked() {
                         cycle_vis_pos = true;
                     }
-                    vresp.on_hover_text("Cycle Visualizer Layout: Top → Bottom → Cover → Compact");
+                    vresp.on_hover_text(vis_pos_hover);
 
                     // Settings gear icon trigger
                     let (sr, sresp) =
@@ -7347,14 +7384,70 @@ impl OpenSoundApp {
         if cycle_vis_pos {
             self.cfg.visualizer_position = self.cfg.visualizer_position.next();
             self.mark_cfg_dirty();
-            self.notify(
-                format!("Layout: {}", self.cfg.visualizer_position.label()),
-                false,
-            );
+            let msg = if self.auto_compact_active
+                && self.cfg.visualizer_position != VisualizerPosition::Hidden
+            {
+                format!(
+                    "Layout: {} (auto-compact while window is small)",
+                    self.cfg.visualizer_position.label()
+                )
+            } else {
+                format!("Layout: {}", self.cfg.visualizer_position.label())
+            };
+            self.notify(msg, false);
         }
         if open_settings {
             self.open_settings(SettingsTab::Appearance);
         }
+    }
+}
+
+/// Computes the active visualizer / player layout for the current Music pane dimensions.
+///
+/// - If the user explicitly chose `VisualizerPosition::Hidden` (Compact Playbar), this ALWAYS
+///   stays `Hidden` regardless of how large the window grows.
+/// - Otherwise (`Top`, `Bottom`, or `Showcase`), automatically falls back to `Hidden` (Compact
+///   Playbar) whenever the pane is too narrow (`< 540px`) or too short to fit both the dense
+///   visualizer/showcase and a usable track list, with `30px` hysteresis to prevent border flicker.
+pub fn compute_effective_visualizer_position(
+    preferred: VisualizerPosition,
+    stack_len: usize,
+    pane_w: f32,
+    pane_h: f32,
+    was_auto_compact: bool,
+) -> (VisualizerPosition, bool) {
+    if preferred == VisualizerPosition::Hidden {
+        return (VisualizerPosition::Hidden, false);
+    }
+
+    const MIN_W_ENTER: f32 = 540.0;
+    const HYSTERESIS: f32 = 30.0;
+    const MIN_LIST_H: f32 = 240.0;
+
+    let dense_player_h = match preferred {
+        VisualizerPosition::Top | VisualizerPosition::Bottom => {
+            let stack_h = visualizers::stack_total_height(stack_len.max(1));
+            let transport_h = if (pane_w - 20.0) >= 820.0 { 30.0 } else { 64.0 };
+            40.0 + 36.0 + stack_h + transport_h + 16.0
+        }
+        VisualizerPosition::Showcase => {
+            let card_h = if pane_w < 840.0 { 216.0 } else { 196.0 };
+            40.0 + card_h + 10.0
+        }
+        VisualizerPosition::Hidden => unreachable!(),
+    };
+
+    let min_h_enter = dense_player_h + MIN_LIST_H;
+    let enter_compact = if was_auto_compact {
+        pane_w < (MIN_W_ENTER + HYSTERESIS) || pane_h < (min_h_enter + HYSTERESIS)
+    } else {
+        pane_w < MIN_W_ENTER || pane_h < min_h_enter
+    };
+
+    if enter_compact {
+        (VisualizerPosition::Hidden, true)
+    } else {
+        (preferred, false)
     }
 }
 
@@ -7688,6 +7781,63 @@ mod tests {
         assert_eq!(
             extract_type_to_filter_text(&[Event::Text("d".into())], alt),
             ""
+        );
+    }
+
+    #[test]
+    fn responsive_visualizer_auto_compacts_when_small_and_respects_manual_compact() {
+        // 1. User explicitly chose Compact (`Hidden`): NEVER restores dense UI even when huge!
+        assert_eq!(
+            compute_effective_visualizer_position(VisualizerPosition::Hidden, 2, 1920.0, 1080.0, false),
+            (VisualizerPosition::Hidden, false)
+        );
+        assert_eq!(
+            compute_effective_visualizer_position(VisualizerPosition::Hidden, 1, 2560.0, 1440.0, true),
+            (VisualizerPosition::Hidden, false)
+        );
+
+        // 2. Large pane preserves preferred dense layout (Top / Bottom / Showcase)
+        assert_eq!(
+            compute_effective_visualizer_position(VisualizerPosition::Bottom, 2, 935.0, 1016.0, false),
+            (VisualizerPosition::Bottom, false)
+        );
+        assert_eq!(
+            compute_effective_visualizer_position(VisualizerPosition::Showcase, 1, 900.0, 720.0, false),
+            (VisualizerPosition::Showcase, false)
+        );
+
+        // 3. Narrow window (< 540px pane width) auto-compacts; hysteresis holds until >= 570px
+        assert_eq!(
+            compute_effective_visualizer_position(VisualizerPosition::Top, 1, 500.0, 900.0, false),
+            (VisualizerPosition::Hidden, true)
+        );
+        assert_eq!(
+            compute_effective_visualizer_position(VisualizerPosition::Top, 1, 555.0, 900.0, true),
+            (VisualizerPosition::Hidden, true)
+        );
+        assert_eq!(
+            compute_effective_visualizer_position(VisualizerPosition::Top, 1, 580.0, 900.0, true),
+            (VisualizerPosition::Top, false)
+        );
+
+        // 4. Short window auto-compacts (adapts to stacked visualizer count!) and restores when tall again
+        //    2 stacked visualizers need ~538px (wide) -> 500px quarter-tile auto-compacts, 580px restores
+        assert_eq!(
+            compute_effective_visualizer_position(VisualizerPosition::Bottom, 2, 900.0, 500.0, false),
+            (VisualizerPosition::Hidden, true)
+        );
+        assert_eq!(
+            compute_effective_visualizer_position(VisualizerPosition::Bottom, 2, 900.0, 580.0, true),
+            (VisualizerPosition::Bottom, false)
+        );
+        //    Showcase auto-compacts when short and restores when enlarged
+        assert_eq!(
+            compute_effective_visualizer_position(VisualizerPosition::Showcase, 1, 900.0, 450.0, false),
+            (VisualizerPosition::Hidden, true)
+        );
+        assert_eq!(
+            compute_effective_visualizer_position(VisualizerPosition::Showcase, 1, 900.0, 530.0, true),
+            (VisualizerPosition::Showcase, false)
         );
     }
 }
