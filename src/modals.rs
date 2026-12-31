@@ -490,7 +490,7 @@ pub enum StudioPaneAction {
     BackToMusic,
     StartDownloads { jobs: Vec<DownloadJobRequest> },
     StartConversions { jobs: Vec<ConvertJobRequest> },
-    RecheckTools,
+    SavedFoldersChanged,
     InstallTool(InstallToolTarget),
 }
 
@@ -997,6 +997,163 @@ fn secondary_button(
     resp
 }
 
+/// Vertically centered label matching `settings_label` for inline Download/Convert control rows.
+fn inline_label(ui: &mut Ui, text: &str, height: f32, color: Color32) {
+    let font = FontId::proportional(12.0);
+    let w = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font.clone(), color)
+        .size()
+        .x
+        + 2.0;
+    let (r, _) = ui.allocate_exact_size(Vec2::new(w, height), egui::Sense::hover());
+    ui.painter()
+        .text(Pos2::new(r.left(), r.center().y), Align2::LEFT_CENTER, text, font, color);
+}
+
+/// Renders a crisp Tahoe pill toggle paired with a vertically centered label inside an inline row.
+fn inline_pill_toggle(
+    ui: &mut Ui,
+    id: Id,
+    value: &mut bool,
+    label: &str,
+    height: f32,
+    t: &TahoeTheme,
+) -> bool {
+    let changed = theme::draw_pill_toggle(ui, id, value, t.accent, t.foreground).changed();
+    let font = FontId::proportional(12.0);
+    let tw = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), t.text)
+        .size()
+        .x
+        + 2.0;
+    let (lr, lresp) = ui.allocate_exact_size(Vec2::new(tw, height), egui::Sense::click());
+    ui.painter().text(
+        Pos2::new(lr.left(), lr.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        font,
+        t.text,
+    );
+    if lresp.clicked() {
+        *value = !*value;
+        return true;
+    }
+    changed
+}
+
+/// Renders compact clickable chips for saved output folders, with one-click select and `×` remove.
+fn render_saved_folder_chips(
+    ui: &mut Ui,
+    id_prefix: &str,
+    saved_folders: &mut Vec<PathBuf>,
+    active_dir: &mut PathBuf,
+    t: &TahoeTheme,
+    glass_on: bool,
+    glass_op: f32,
+) -> bool {
+    if saved_folders.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    let mut remove_idx: Option<usize> = None;
+    let mut pick_dir: Option<PathBuf> = None;
+    ui.add_space(5.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+        for (i, folder) in saved_folders.iter().enumerate() {
+            let name = folder
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| folder.display().to_string());
+            let is_active = crate::downloader::same_dir_ci(folder, active_dir);
+            let font = FontId::proportional(11.5);
+            let tw = ui
+                .painter()
+                .layout_no_wrap(name.clone(), font.clone(), t.text)
+                .size()
+                .x;
+            let chip_w = (tw + 38.0).clamp(64.0, 190.0);
+            let (chip_r, _) =
+                ui.allocate_exact_size(Vec2::new(chip_w, 23.0), egui::Sense::hover());
+            let pick_r = Rect::from_min_max(
+                chip_r.min,
+                Pos2::new((chip_r.right() - 20.0).max(chip_r.left() + 24.0), chip_r.bottom()),
+            );
+            let rm_r = Rect::from_min_max(
+                Pos2::new(pick_r.right(), chip_r.top()),
+                chip_r.max,
+            );
+            let pick_resp = ui.interact(
+                pick_r,
+                Id::new((id_prefix, "pick", i)),
+                egui::Sense::click(),
+            );
+            let rm_resp = ui.interact(
+                rm_r,
+                Id::new((id_prefix, "rm", i)),
+                egui::Sense::click(),
+            );
+            let hovered = pick_resp.hovered() || rm_resp.hovered();
+            if hovered {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            theme::paint_tahoe_glass_capsule(
+                ui.painter(),
+                chip_r,
+                hovered,
+                is_active,
+                false,
+                t,
+                glass_on,
+                glass_op,
+            );
+            let fg = if is_active {
+                t.accent
+            } else {
+                t.text.gamma_multiply(0.92)
+            };
+            ui.painter().text(
+                Pos2::new(pick_r.left() + 10.0, chip_r.center().y),
+                Align2::LEFT_CENTER,
+                &name,
+                font,
+                fg,
+            );
+            ui.painter().text(
+                rm_r.center(),
+                Align2::CENTER_CENTER,
+                "×",
+                FontId::proportional(12.0),
+                if rm_resp.hovered() {
+                    t.warning
+                } else {
+                    t.secondary
+                },
+            );
+            if pick_resp.on_hover_text(folder.display().to_string()).clicked() {
+                pick_dir = Some(folder.clone());
+            }
+            if rm_resp.on_hover_text("Remove saved folder").clicked() {
+                remove_idx = Some(i);
+            }
+        }
+    });
+    if let Some(p) = pick_dir {
+        *active_dir = p;
+    }
+    if let Some(idx) = remove_idx {
+        if idx < saved_folders.len() {
+            saved_folders.remove(idx);
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Renders the full-pane Download | Convert view directly inside the main window pane.
 #[allow(clippy::too_many_arguments)]
 pub fn render_media_studio_pane(
@@ -1004,6 +1161,7 @@ pub fn render_media_studio_pane(
     ms: &mut MediaStudioState,
     cur_dir: &Path,
     selected_paths: &[PathBuf],
+    saved_folders: &mut Vec<PathBuf>,
     downloader: &DownloadManager,
     converter: &ConverterManager,
     tool_status: &ToolStatus,
@@ -1012,18 +1170,26 @@ pub fn render_media_studio_pane(
     t: &TahoeTheme,
     glass_on: bool,
     glass_op: f32,
+    sidebar_open: bool,
 ) -> StudioPaneAction {
     let mut action = StudioPaneAction::None;
     let dl_snap = downloader.snapshot();
     let cv_snap = converter.snapshot();
     let inst_snap = tool_installer.snapshot();
 
+    // Exact 0px top-bar alignment with sidebar floating glass header (`glass_r.top=8 + pad=8 = 16`, row h=28 -> center=30).
+    let top_margin = if sidebar_open { 16 } else { 4 };
     egui::Frame::new()
-        .inner_margin(Margin::symmetric(16, 10))
+        .inner_margin(Margin {
+            left: 16,
+            right: 16,
+            top: top_margin,
+            bottom: 14,
+        })
         .show(ui, |ui| {
-            // Top bar: Clean segmented `Download | Convert` switcher on left, `Re-check` + `Music` pills on right
+            // Top bar: Segmented `Download | Convert` switcher on left, clean `Music` pill on right
             ui.horizontal(|ui| {
-                ui.set_height(32.0);
+                ui.set_height(28.0);
 
                 let active_sub = match ms.tab {
                     StudioTab::Download => 0,
@@ -1058,25 +1224,24 @@ pub fn render_media_studio_pane(
                 }
 
                 if dl_snap.active {
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(format!("{} {}", dl_snap.active_engine, dl_snap.progress_badge()))
-                            .size(11.5)
-                            .strong()
-                            .color(t.success),
+                    ui.add_space(10.0);
+                    inline_label(
+                        ui,
+                        &format!("{} {}", dl_snap.active_engine, dl_snap.progress_badge()),
+                        28.0,
+                        t.success,
                     );
                 } else if cv_snap.active {
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(format!("FFmpeg {:.0}%", cv_snap.progress * 100.0))
-                            .size(11.5)
-                            .strong()
-                            .color(t.success),
+                    ui.add_space(10.0);
+                    inline_label(
+                        ui,
+                        &format!("FFmpeg {:.0}%", cv_snap.progress * 100.0),
+                        28.0,
+                        t.success,
                     );
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
                     if theme::draw_glass_capsule_button(
                         ui,
                         Id::new("studio_back_music"),
@@ -1093,31 +1258,12 @@ pub fn render_media_studio_pane(
                     {
                         action = StudioPaneAction::BackToMusic;
                     }
-
-                    let recheck_lbl = if tool_probing { "Checking…" } else { "Re-check" };
-                    if theme::draw_glass_capsule_button(
-                        ui,
-                        Id::new("studio_recheck_btn"),
-                        Some(SfSymbol::ArrowCounterclockwise),
-                        recheck_lbl,
-                        26.0,
-                        false,
-                        false,
-                        t,
-                        glass_on,
-                        glass_op,
-                    )
-                    .clicked()
-                        && !tool_probing
-                    {
-                        action = StudioPaneAction::RecheckTools;
-                    }
                 });
             });
 
-            // Missing-Tools Banner (ONLY shown when any CLI tool is missing!)
-            if tool_status.any_missing() {
-                ui.add_space(8.0);
+            // Missing-Tools Banner (hidden during initial background probe so installed tools never flash red!)
+            if (tool_status.any_missing() && !tool_probing) || inst_snap.active {
+                ui.add_space(10.0);
                 let mut missing = Vec::with_capacity(3);
                 if !tool_status.ffmpeg_ok {
                     missing.push("FFmpeg");
@@ -1128,30 +1274,45 @@ pub fn render_media_studio_pane(
                 if !tool_status.spotdl_ok {
                     missing.push("spotDL");
                 }
-                let missing_lbl = format!("Missing: {}", missing.join(", "));
+                let banner_txt = if inst_snap.active && !inst_snap.status_line.is_empty() {
+                    inst_snap.status_line.clone()
+                } else if let Some(ref err) = inst_snap.last_error {
+                    err.clone()
+                } else {
+                    format!("Missing: {}", missing.join(", "))
+                };
+                let banner_col = if inst_snap.active {
+                    t.accent
+                } else {
+                    t.warning
+                };
 
                 egui::Frame::new()
-                    .fill(t.warning.gamma_multiply(0.08))
+                    .fill(banner_col.gamma_multiply(0.08))
                     .corner_radius(CornerRadius::same(12))
-                    .stroke(Stroke::new(1.0, t.warning.gamma_multiply(0.32)))
-                    .inner_margin(Margin::symmetric(12, 7))
+                    .stroke(Stroke::new(1.0, banner_col.gamma_multiply(0.32)))
+                    .inner_margin(Margin::symmetric(12, 8))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.set_height(28.0);
-                            ui.label(
-                                RichText::new(&missing_lbl)
-                                    .size(12.0)
-                                    .strong()
-                                    .color(t.text),
+                            let txt_max = (ui.available_width() - 108.0).max(100.0);
+                            let (txt_r, _) = ui.allocate_exact_size(
+                                Vec2::new(txt_max, 24.0),
+                                egui::Sense::hover(),
                             );
-                            if inst_snap.active && !inst_snap.status_line.is_empty() {
-                                ui.add_space(8.0);
-                                ui.label(
-                                    RichText::new(&inst_snap.status_line)
-                                        .size(11.5)
-                                        .color(t.secondary),
+                            let galley = ui.painter().layout(
+                                banner_txt.clone(),
+                                FontId::proportional(12.0),
+                                t.text,
+                                txt_max,
+                            );
+                            ui.painter()
+                                .with_clip_rect(txt_r.intersect(ui.painter().clip_rect()))
+                                .galley(
+                                    Pos2::new(txt_r.left(), txt_r.center().y - galley.size().y * 0.5),
+                                    galley,
+                                    t.text,
                                 );
-                            }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let btn_lbl = if inst_snap.active { "Installing…" } else { "Install" };
                                 if primary_button(
@@ -1170,494 +1331,614 @@ pub fn render_media_studio_pane(
                                 }
                             });
                         });
+                        if inst_snap.active {
+                            ui.add_space(6.0);
+                            paint_progress_bar(ui, inst_snap.progress, t);
+                        }
                     });
             }
 
-            ui.add_space(10.0);
+            ui.add_space(12.0);
 
-            match ms.tab {
-                // -------------------------------------------------------------
-                // SUB-TAB 1: DOWNLOADER (yt-dlp / spotDL)
-                // -------------------------------------------------------------
-                StudioTab::Download => {
-                    ui.label(RichText::new("URLs").size(12.0).color(t.secondary));
-                    ui.add_space(4.0);
-                    let urls_resp = ui.add_sized(
-                        Vec2::new(ui.available_width(), 92.0),
-                        egui::TextEdit::multiline(&mut ms.urls_input)
-                            .id(Id::new("studio_urls_input"))
-                            .hint_text("https://..."),
-                    );
-                    theme::attach_text_edit_context_menu(&urls_resp, &mut ms.urls_input, false);
-                    ui.add_space(10.0);
+            // Body occupies everything above the pinned 44px bottom-right action footer bar!
+            let footer_h = 44.0;
+            let body_h = (ui.available_height() - footer_h).max(120.0);
+            let body_w = ui.available_width();
 
-                    // Crisp vertically centered Engine / Format / Playlist controls
-                    let wide_opts = ui.available_width() >= 520.0;
-                    if wide_opts {
-                        ui.horizontal(|ui| {
-                            ui.set_height(26.0);
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.label(RichText::new("Engine").size(12.0).color(t.secondary));
-                            egui::ComboBox::from_id_salt("dl_eng_cb")
-                                .selected_text(ms.engine.label())
-                                .show_ui(ui, |ui| {
-                                    for e in DownloadEngine::ALL {
-                                        ui.selectable_value(&mut ms.engine, *e, e.label());
-                                    }
-                                });
-                            ui.add_space(10.0);
-                            ui.label(RichText::new("Format").size(12.0).color(t.secondary));
-                            egui::ComboBox::from_id_salt("dl_fmt_cb")
-                                .selected_text(ms.format.label())
-                                .show_ui(ui, |ui| {
-                                    for f in DownloadFormat::ALL {
-                                        ui.selectable_value(&mut ms.format, *f, f.label());
-                                    }
-                                });
-                            ui.add_space(10.0);
-                            ui.label(RichText::new("Playlist").size(12.0).color(t.secondary));
-                            egui::ComboBox::from_id_salt("dl_pl_cb")
-                                .selected_text(ms.playlist_mode.label())
-                                .show_ui(ui, |ui| {
-                                    for pm in PlaylistMode::ALL {
-                                        ui.selectable_value(&mut ms.playlist_mode, *pm, pm.label());
-                                    }
-                                });
-                        });
-                    } else {
-                        ui.horizontal(|ui| {
-                            ui.set_height(26.0);
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.label(RichText::new("Engine").size(12.0).color(t.secondary));
-                            egui::ComboBox::from_id_salt("dl_eng_cb")
-                                .selected_text(ms.engine.label())
-                                .show_ui(ui, |ui| {
-                                    for e in DownloadEngine::ALL {
-                                        ui.selectable_value(&mut ms.engine, *e, e.label());
-                                    }
-                                });
-                            ui.add_space(8.0);
-                            ui.label(RichText::new("Format").size(12.0).color(t.secondary));
-                            egui::ComboBox::from_id_salt("dl_fmt_cb")
-                                .selected_text(ms.format.label())
-                                .show_ui(ui, |ui| {
-                                    for f in DownloadFormat::ALL {
-                                        ui.selectable_value(&mut ms.format, *f, f.label());
-                                    }
-                                });
-                        });
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.set_height(26.0);
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.label(RichText::new("Playlist").size(12.0).color(t.secondary));
-                            egui::ComboBox::from_id_salt("dl_pl_cb")
-                                .selected_text(ms.playlist_mode.label())
-                                .show_ui(ui, |ui| {
-                                    for pm in PlaylistMode::ALL {
-                                        ui.selectable_value(&mut ms.playlist_mode, *pm, pm.label());
-                                    }
-                                });
-                        });
-                    }
-                    ui.add_space(8.0);
-
-                    ui.horizontal(|ui| {
-                        ui.set_height(24.0);
-                        ui.spacing_mut().item_spacing.x = 12.0;
-                        ui.checkbox(&mut ms.embed_metadata, "Embed Metadata");
-                        ui.checkbox(&mut ms.embed_thumbnail, "Embed Cover Art");
-                    });
-                    ui.add_space(8.0);
-
-                    ui.horizontal(|ui| {
-                        ui.set_height(28.0);
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.label(RichText::new("Folder").size(12.0).color(t.secondary));
-                        let mut dir_str = ms.output_dir.display().to_string();
-                        let edit_w = (ui.available_width() - 170.0).max(120.0);
-                        let dl_dir_resp = ui.add_sized(
-                            Vec2::new(edit_w, 26.0),
-                            egui::TextEdit::singleline(&mut dir_str)
-                                .id(Id::new("studio_dl_dir")),
-                        );
-                        if dl_dir_resp.changed()
-                            || theme::attach_text_edit_context_menu(&dl_dir_resp, &mut dir_str, false)
-                        {
-                            ms.output_dir = PathBuf::from(dir_str);
-                        }
-                        if secondary_button(ui, "Current", t, glass_on, glass_op).clicked() {
-                            ms.output_dir = cur_dir.to_path_buf();
-                        }
-                        if secondary_button(ui, "Browse…", t, glass_on, glass_op).clicked() {
-                            if let Some(p) =
-                                pick_folder_dialog("Select Download Folder", Some(&ms.output_dir))
-                            {
-                                ms.output_dir = p;
-                            }
-                        }
-                    });
-                    ui.add_space(10.0);
-
-                    paint_progress_bar(ui, dl_snap.progress, t);
-                    let status_txt = if let Some((c, tot)) = dl_snap.playlist_item {
-                        format!("Item {c}/{tot} · {}", dl_snap.status_line)
-                    } else {
-                        dl_snap.status_line.clone()
-                    };
-                    if !status_txt.trim().is_empty() {
-                        ui.add_space(5.0);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(status_txt).size(12.0).color(t.secondary),
-                            )
-                            .truncate(),
-                        );
-                    }
-                    ui.add_space(8.0);
-
-                    let log_h = (ui.available_height() - 48.0).max(100.0);
-                    paint_log_console(ui, "dl_log_scroll", log_h, &dl_snap.logs, t);
-
-                    ui.add_space(8.0);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let urls: Vec<String> = ms
-                            .urls_input
-                            .lines()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                            .collect();
-                        if primary_button(ui, "Download", t, !urls.is_empty(), glass_on, glass_op)
-                            .clicked()
-                            && !urls.is_empty()
-                        {
-                            let jobs = urls
-                                .into_iter()
-                                .map(|url| DownloadJobRequest {
-                                    url,
-                                    engine: ms.engine,
-                                    format: ms.format,
-                                    playlist_mode: ms.playlist_mode,
-                                    output_dir: ms.output_dir.clone(),
-                                    embed_metadata: ms.embed_metadata,
-                                    embed_thumbnail: ms.embed_thumbnail,
-                                })
-                                .collect();
-                            ms.urls_input.clear();
-                            action = StudioPaneAction::StartDownloads { jobs };
-                        }
-                        if dl_snap.active
-                            && secondary_button(ui, "Cancel", t, glass_on, glass_op).clicked()
-                        {
-                            downloader.cancel_current();
-                        }
-                    });
-                }
-
-                // -------------------------------------------------------------
-                // SUB-TAB 2: FFMPEG CONVERTER
-                // -------------------------------------------------------------
-                StudioTab::Convert => {
-                    ui.horizontal(|ui| {
-                        ui.set_height(28.0);
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        if secondary_button(ui, "Add Files…", t, glass_on, glass_op).clicked() {
-                            let picked = pick_media_files_dialog(Some(cur_dir));
-                            for p in picked {
-                                if !ms.conv_files.contains(&p) {
-                                    ms.conv_files.push(p);
-                                }
-                            }
-                        }
-                        if !selected_paths.is_empty() {
-                            let add_lbl = if selected_paths.len() > 1 {
-                                format!("Add Selected ({})", selected_paths.len())
-                            } else {
-                                "Add Selected".to_string()
-                            };
-                            if secondary_button(ui, &add_lbl, t, glass_on, glass_op).clicked() {
-                                for p in selected_paths {
-                                    if !ms.conv_files.contains(p) {
-                                        ms.conv_files.push(p.clone());
-                                    }
-                                }
-                            }
-                        }
-                        if !ms.conv_files.is_empty()
-                            && secondary_button(ui, "Clear", t, glass_on, glass_op).clicked()
-                        {
-                            ms.conv_files.clear();
-                        }
-                    });
-                    ui.add_space(8.0);
-
-                    // Drop-target queue container
-                    egui::Frame::new()
-                        .fill(t.background.gamma_multiply(0.75))
-                        .corner_radius(CornerRadius::same(10))
-                        .stroke(Stroke::new(1.0, t.border))
-                        .inner_margin(Margin::same(8))
+            ui.allocate_ui_with_layout(
+                Vec2::new(body_w, body_h),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt(("studio_body_scroll", ms.tab as u8))
+                        .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            egui::ScrollArea::vertical()
-                                .id_salt("conv_files_scroll")
-                                .max_height(116.0)
-                                .show(ui, |ui| {
-                                    ui.set_min_width(ui.available_width());
-                                    if ms.conv_files.is_empty() {
-                                        ui.add_space(18.0);
-                                        ui.vertical_centered(|ui| {
-                                            ui.label(
-                                                RichText::new("Drop files here")
-                                                    .size(12.0)
-                                                    .color(t.secondary),
-                                            );
+                            ui.set_min_width(ui.available_width());
+
+                            match ms.tab {
+                                // -------------------------------------------------------------
+                                // SUB-TAB 1: DOWNLOADER (yt-dlp / spotDL)
+                                // -------------------------------------------------------------
+                                StudioTab::Download => {
+                                    ui.label(RichText::new("URLs").size(12.0).color(t.secondary));
+                                    ui.add_space(4.0);
+                                    let urls_resp = ui.add_sized(
+                                        Vec2::new(ui.available_width(), 96.0),
+                                        egui::TextEdit::multiline(&mut ms.urls_input)
+                                            .id(Id::new("studio_urls_input"))
+                                            .hint_text("https://..."),
+                                    );
+                                    theme::attach_text_edit_context_menu(&urls_resp, &mut ms.urls_input, false);
+                                    ui.add_space(12.0);
+
+                                    // Perfectly inline Engine / Format / Playlist row
+                                    let wide_opts = ui.available_width() >= 520.0;
+                                    if wide_opts {
+                                        ui.horizontal(|ui| {
+                                            ui.set_height(26.0);
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            inline_label(ui, "Engine", 26.0, t.secondary);
+                                            egui::ComboBox::from_id_salt("dl_eng_cb")
+                                                .selected_text(ms.engine.label())
+                                                .show_ui(ui, |ui| {
+                                                    for e in DownloadEngine::ALL {
+                                                        ui.selectable_value(&mut ms.engine, *e, e.label());
+                                                    }
+                                                });
+                                            ui.add_space(12.0);
+                                            inline_label(ui, "Format", 26.0, t.secondary);
+                                            egui::ComboBox::from_id_salt("dl_fmt_cb")
+                                                .selected_text(ms.format.label())
+                                                .show_ui(ui, |ui| {
+                                                    for f in DownloadFormat::ALL {
+                                                        ui.selectable_value(&mut ms.format, *f, f.label());
+                                                    }
+                                                });
+                                            ui.add_space(12.0);
+                                            inline_label(ui, "Playlist", 26.0, t.secondary);
+                                            egui::ComboBox::from_id_salt("dl_pl_cb")
+                                                .selected_text(ms.playlist_mode.label())
+                                                .show_ui(ui, |ui| {
+                                                    for pm in PlaylistMode::ALL {
+                                                        ui.selectable_value(&mut ms.playlist_mode, *pm, pm.label());
+                                                    }
+                                                });
                                         });
-                                        ui.add_space(18.0);
                                     } else {
-                                        let mut rm_idx = None;
-                                        for (i, p) in ms.conv_files.iter().enumerate() {
-                                            ui.horizontal(|ui| {
-                                                let name = p
-                                                    .file_name()
-                                                    .and_then(|s| s.to_str())
-                                                    .unwrap_or("file");
-                                                let ext = p
-                                                    .extension()
-                                                    .and_then(|s| s.to_str())
-                                                    .unwrap_or("")
-                                                    .to_ascii_uppercase();
-                                                let lbl_w = (ui.available_width() - 32.0).max(120.0);
-                                                ui.add_sized(
-                                                    Vec2::new(lbl_w, 20.0),
-                                                    egui::Label::new(
-                                                        RichText::new(format!("[{ext}] {name}"))
-                                                            .size(12.0)
-                                                            .color(t.text),
-                                                    )
-                                                    .truncate(),
-                                                );
-                                                if ui.small_button("×").clicked() {
-                                                    rm_idx = Some(i);
+                                        ui.horizontal(|ui| {
+                                            ui.set_height(26.0);
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            inline_label(ui, "Engine", 26.0, t.secondary);
+                                            egui::ComboBox::from_id_salt("dl_eng_cb")
+                                                .selected_text(ms.engine.label())
+                                                .show_ui(ui, |ui| {
+                                                    for e in DownloadEngine::ALL {
+                                                        ui.selectable_value(&mut ms.engine, *e, e.label());
+                                                    }
+                                                });
+                                            ui.add_space(8.0);
+                                            inline_label(ui, "Format", 26.0, t.secondary);
+                                            egui::ComboBox::from_id_salt("dl_fmt_cb")
+                                                .selected_text(ms.format.label())
+                                                .show_ui(ui, |ui| {
+                                                    for f in DownloadFormat::ALL {
+                                                        ui.selectable_value(&mut ms.format, *f, f.label());
+                                                    }
+                                                });
+                                        });
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            ui.set_height(26.0);
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            inline_label(ui, "Playlist", 26.0, t.secondary);
+                                            egui::ComboBox::from_id_salt("dl_pl_cb")
+                                                .selected_text(ms.playlist_mode.label())
+                                                .show_ui(ui, |ui| {
+                                                    for pm in PlaylistMode::ALL {
+                                                        ui.selectable_value(&mut ms.playlist_mode, *pm, pm.label());
+                                                    }
+                                                });
+                                        });
+                                    }
+                                    ui.add_space(10.0);
+
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(26.0);
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        inline_pill_toggle(ui, Id::new("dl_embed_meta"), &mut ms.embed_metadata, "Embed Metadata", 26.0, t);
+                                        ui.add_space(10.0);
+                                        inline_pill_toggle(ui, Id::new("dl_embed_cover"), &mut ms.embed_thumbnail, "Embed Cover Art", 26.0, t);
+                                    });
+                                    ui.add_space(10.0);
+
+                                    // Folder row + Save preset toggle + Current + Browse…
+                                    let is_saved = saved_folders
+                                        .iter()
+                                        .any(|p| crate::downloader::same_dir_ci(p, &ms.output_dir));
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(28.0);
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        inline_label(ui, "Folder", 28.0, t.secondary);
+                                        let mut dir_str = ms.output_dir.display().to_string();
+                                        let btn_reserve = 200.0;
+                                        let edit_w = (ui.available_width() - btn_reserve).max(110.0);
+                                        let dl_dir_resp = ui.add_sized(
+                                            Vec2::new(edit_w, 26.0),
+                                            egui::TextEdit::singleline(&mut dir_str)
+                                                .id(Id::new("studio_dl_dir")),
+                                        );
+                                        if dl_dir_resp.changed()
+                                            || theme::attach_text_edit_context_menu(&dl_dir_resp, &mut dir_str, false)
+                                        {
+                                            ms.output_dir = PathBuf::from(dir_str);
+                                        }
+                                        let save_resp = theme::draw_glass_icon_circle(
+                                            ui,
+                                            if is_saved { SfSymbol::BookmarkFill } else { SfSymbol::Bookmark },
+                                            26.0,
+                                            13.0,
+                                            is_saved,
+                                            false,
+                                            t,
+                                            glass_on,
+                                            glass_op,
+                                        )
+                                        .on_hover_text(if is_saved {
+                                            "Remove folder from presets"
+                                        } else {
+                                            "Save folder preset"
+                                        });
+                                        if save_resp.clicked() {
+                                            crate::config::toggle_saved_folder_in_vec(
+                                                saved_folders,
+                                                &ms.output_dir,
+                                            );
+                                            action = StudioPaneAction::SavedFoldersChanged;
+                                        }
+                                        if secondary_button(ui, "Current", t, glass_on, glass_op).clicked() {
+                                            ms.output_dir = cur_dir.to_path_buf();
+                                        }
+                                        if secondary_button(ui, "Browse…", t, glass_on, glass_op).clicked() {
+                                            if let Some(p) =
+                                                pick_folder_dialog("Select Download Folder", Some(&ms.output_dir))
+                                            {
+                                                ms.output_dir = p;
+                                            }
+                                        }
+                                    });
+                                    if render_saved_folder_chips(
+                                        ui,
+                                        "dl_saved",
+                                        saved_folders,
+                                        &mut ms.output_dir,
+                                        t,
+                                        glass_on,
+                                        glass_op,
+                                    ) {
+                                        action = StudioPaneAction::SavedFoldersChanged;
+                                    }
+
+                                    // Clean progress + single status line ONLY (zero log console clutter!)
+                                    let status_txt = if let Some((c, tot)) = dl_snap.playlist_item {
+                                        format!("Item {c}/{tot} · {}", dl_snap.status_line)
+                                    } else {
+                                        dl_snap.status_line.clone()
+                                    };
+                                    if dl_snap.active || !status_txt.trim().is_empty() {
+                                        ui.add_space(16.0);
+                                        paint_progress_bar(ui, dl_snap.progress, t);
+                                        if !status_txt.trim().is_empty() {
+                                            ui.add_space(6.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(status_txt).size(12.0).color(t.secondary),
+                                                )
+                                                .truncate(),
+                                            );
+                                        }
+                                    }
+                                }
+
+                                // -------------------------------------------------------------
+                                // SUB-TAB 2: FFMPEG CONVERTER
+                                // -------------------------------------------------------------
+                                StudioTab::Convert => {
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(28.0);
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        if secondary_button(ui, "Add Files…", t, glass_on, glass_op).clicked() {
+                                            let picked = pick_media_files_dialog(Some(cur_dir));
+                                            for p in picked {
+                                                if !ms.conv_files.contains(&p) {
+                                                    ms.conv_files.push(p);
                                                 }
+                                            }
+                                        }
+                                        if !selected_paths.is_empty() {
+                                            let add_lbl = if selected_paths.len() > 1 {
+                                                format!("Add Selected ({})", selected_paths.len())
+                                            } else {
+                                                "Add Selected".to_string()
+                                            };
+                                            if secondary_button(ui, &add_lbl, t, glass_on, glass_op).clicked() {
+                                                for p in selected_paths {
+                                                    if !ms.conv_files.contains(p) {
+                                                        ms.conv_files.push(p.clone());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if !ms.conv_files.is_empty()
+                                            && secondary_button(ui, "Clear", t, glass_on, glass_op).clicked()
+                                        {
+                                            ms.conv_files.clear();
+                                        }
+                                    });
+                                    ui.add_space(8.0);
+
+                                    // Drop-target queue container
+                                    egui::Frame::new()
+                                        .fill(t.background.gamma_multiply(0.75))
+                                        .corner_radius(CornerRadius::same(10))
+                                        .stroke(Stroke::new(1.0, t.border))
+                                        .inner_margin(Margin::same(8))
+                                        .show(ui, |ui| {
+                                            egui::ScrollArea::vertical()
+                                                .id_salt("conv_files_scroll")
+                                                .max_height(132.0)
+                                                .show(ui, |ui| {
+                                                    ui.set_min_width(ui.available_width());
+                                                    if ms.conv_files.is_empty() {
+                                                        ui.add_space(22.0);
+                                                        ui.vertical_centered(|ui| {
+                                                            ui.label(
+                                                                RichText::new("Drop files here")
+                                                                    .size(12.0)
+                                                                    .color(t.secondary),
+                                                            );
+                                                        });
+                                                        ui.add_space(22.0);
+                                                    } else {
+                                                        let mut rm_idx = None;
+                                                        for (i, p) in ms.conv_files.iter().enumerate() {
+                                                            ui.horizontal(|ui| {
+                                                                let name = p
+                                                                    .file_name()
+                                                                    .and_then(|s| s.to_str())
+                                                                    .unwrap_or("file");
+                                                                let ext = p
+                                                                    .extension()
+                                                                    .and_then(|s| s.to_str())
+                                                                    .unwrap_or("")
+                                                                    .to_ascii_uppercase();
+                                                                let lbl_w = (ui.available_width() - 32.0).max(120.0);
+                                                                ui.add_sized(
+                                                                    Vec2::new(lbl_w, 20.0),
+                                                                    egui::Label::new(
+                                                                        RichText::new(format!("[{ext}] {name}"))
+                                                                            .size(12.0)
+                                                                            .color(t.text),
+                                                                    )
+                                                                    .truncate(),
+                                                                );
+                                                                if ui.small_button("×").clicked() {
+                                                                    rm_idx = Some(i);
+                                                                }
+                                                            });
+                                                        }
+                                                        if let Some(i) = rm_idx {
+                                                            ms.conv_files.remove(i);
+                                                        }
+                                                    }
+                                                });
+                                        });
+                                    ui.add_space(12.0);
+
+                                    // Perfectly inline Target / Bitrate / Rate / Channels controls
+                                    let wide_conv = ui.available_width() >= 660.0;
+                                    if wide_conv {
+                                        ui.horizontal(|ui| {
+                                            ui.set_height(26.0);
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            inline_label(ui, "Format", 26.0, t.secondary);
+                                            egui::ComboBox::from_id_salt("conv_fmt_cb")
+                                                .selected_text(ms.conv_opts.format.label())
+                                                .show_ui(ui, |ui| {
+                                                    for f in ConvertFormat::ALL {
+                                                        ui.selectable_value(&mut ms.conv_opts.format, *f, f.label());
+                                                    }
+                                                });
+                                            if ms.conv_opts.format.uses_audio_bitrate() {
+                                                ui.add_space(10.0);
+                                                inline_label(ui, "Bitrate", 26.0, t.secondary);
+                                                egui::ComboBox::from_id_salt("conv_br_cb")
+                                                    .selected_text(ms.conv_opts.bitrate.label())
+                                                    .show_ui(ui, |ui| {
+                                                        for b in AudioBitrate::ALL {
+                                                            ui.selectable_value(
+                                                                &mut ms.conv_opts.bitrate,
+                                                                *b,
+                                                                b.label(),
+                                                            );
+                                                        }
+                                                    });
+                                            }
+                                            ui.add_space(10.0);
+                                            inline_label(ui, "Rate", 26.0, t.secondary);
+                                            egui::ComboBox::from_id_salt("conv_sr_cb")
+                                                .selected_text(ms.conv_opts.sample_rate.label())
+                                                .show_ui(ui, |ui| {
+                                                    for sr in SampleRateOption::ALL {
+                                                        ui.selectable_value(
+                                                            &mut ms.conv_opts.sample_rate,
+                                                            *sr,
+                                                            sr.label(),
+                                                        );
+                                                    }
+                                                });
+                                            ui.add_space(10.0);
+                                            inline_label(ui, "Channels", 26.0, t.secondary);
+                                            egui::ComboBox::from_id_salt("conv_ch_cb")
+                                                .selected_text(ms.conv_opts.channels.label())
+                                                .show_ui(ui, |ui| {
+                                                    for ch in ChannelsOption::ALL {
+                                                        ui.selectable_value(
+                                                            &mut ms.conv_opts.channels,
+                                                            *ch,
+                                                            ch.label(),
+                                                        );
+                                                    }
+                                                });
+                                        });
+                                    } else {
+                                        ui.horizontal(|ui| {
+                                            ui.set_height(26.0);
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            inline_label(ui, "Format", 26.0, t.secondary);
+                                            egui::ComboBox::from_id_salt("conv_fmt_cb")
+                                                .selected_text(ms.conv_opts.format.label())
+                                                .show_ui(ui, |ui| {
+                                                    for f in ConvertFormat::ALL {
+                                                        ui.selectable_value(&mut ms.conv_opts.format, *f, f.label());
+                                                    }
+                                                });
+                                            if ms.conv_opts.format.uses_audio_bitrate() {
+                                                ui.add_space(8.0);
+                                                inline_label(ui, "Bitrate", 26.0, t.secondary);
+                                                egui::ComboBox::from_id_salt("conv_br_cb")
+                                                    .selected_text(ms.conv_opts.bitrate.label())
+                                                    .show_ui(ui, |ui| {
+                                                        for b in AudioBitrate::ALL {
+                                                            ui.selectable_value(
+                                                                &mut ms.conv_opts.bitrate,
+                                                                *b,
+                                                                b.label(),
+                                                            );
+                                                        }
+                                                    });
+                                            }
+                                        });
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            ui.set_height(26.0);
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            inline_label(ui, "Rate", 26.0, t.secondary);
+                                            egui::ComboBox::from_id_salt("conv_sr_cb")
+                                                .selected_text(ms.conv_opts.sample_rate.label())
+                                                .show_ui(ui, |ui| {
+                                                    for sr in SampleRateOption::ALL {
+                                                        ui.selectable_value(
+                                                            &mut ms.conv_opts.sample_rate,
+                                                            *sr,
+                                                            sr.label(),
+                                                        );
+                                                    }
+                                                });
+                                            ui.add_space(8.0);
+                                            inline_label(ui, "Channels", 26.0, t.secondary);
+                                            egui::ComboBox::from_id_salt("conv_ch_cb")
+                                                .selected_text(ms.conv_opts.channels.label())
+                                                .show_ui(ui, |ui| {
+                                                    for ch in ChannelsOption::ALL {
+                                                        ui.selectable_value(
+                                                            &mut ms.conv_opts.channels,
+                                                            *ch,
+                                                            ch.label(),
+                                                        );
+                                                    }
+                                                });
+                                        });
+                                    }
+                                    ui.add_space(10.0);
+
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(26.0);
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        inline_pill_toggle(ui, Id::new("conv_loudnorm"), &mut ms.conv_opts.loudnorm, "Normalize (-14 LUFS)", 26.0, t);
+                                        ui.add_space(10.0);
+                                        inline_pill_toggle(ui, Id::new("conv_keep_meta"), &mut ms.conv_opts.preserve_metadata, "Keep Metadata", 26.0, t);
+                                    });
+                                    ui.add_space(10.0);
+
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(28.0);
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        inline_pill_toggle(ui, Id::new("conv_same_dir"), &mut ms.conv_same_dir, "Same folder as source", 28.0, t);
+                                    });
+                                    if !ms.conv_same_dir {
+                                        ui.add_space(8.0);
+                                        let is_saved = saved_folders
+                                            .iter()
+                                            .any(|p| crate::downloader::same_dir_ci(p, &ms.conv_custom_dir));
+                                        ui.horizontal(|ui| {
+                                            ui.set_height(28.0);
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            inline_label(ui, "Folder", 28.0, t.secondary);
+                                            let mut ds = ms.conv_custom_dir.display().to_string();
+                                            let edit_w = (ui.available_width() - 200.0).max(110.0);
+                                            let conv_dir_resp = ui.add_sized(
+                                                Vec2::new(edit_w, 26.0),
+                                                egui::TextEdit::singleline(&mut ds)
+                                                    .id(Id::new("studio_conv_dir")),
+                                            );
+                                            if conv_dir_resp.changed()
+                                                || theme::attach_text_edit_context_menu(&conv_dir_resp, &mut ds, false)
+                                            {
+                                                ms.conv_custom_dir = PathBuf::from(ds);
+                                            }
+                                            let save_resp = theme::draw_glass_icon_circle(
+                                                ui,
+                                                if is_saved { SfSymbol::BookmarkFill } else { SfSymbol::Bookmark },
+                                                26.0,
+                                                13.0,
+                                                is_saved,
+                                                false,
+                                                t,
+                                                glass_on,
+                                                glass_op,
+                                            )
+                                            .on_hover_text(if is_saved {
+                                                "Remove folder from presets"
+                                            } else {
+                                                "Save folder preset"
                                             });
-                                        }
-                                        if let Some(i) = rm_idx {
-                                            ms.conv_files.remove(i);
+                                            if save_resp.clicked() {
+                                                crate::config::toggle_saved_folder_in_vec(
+                                                    saved_folders,
+                                                    &ms.conv_custom_dir,
+                                                );
+                                                action = StudioPaneAction::SavedFoldersChanged;
+                                            }
+                                            if secondary_button(ui, "Current", t, glass_on, glass_op).clicked() {
+                                                ms.conv_custom_dir = cur_dir.to_path_buf();
+                                            }
+                                            if secondary_button(ui, "Browse…", t, glass_on, glass_op).clicked() {
+                                                if let Some(p) = pick_folder_dialog(
+                                                    "Select Output Folder",
+                                                    Some(&ms.conv_custom_dir),
+                                                ) {
+                                                    ms.conv_custom_dir = p;
+                                                }
+                                            }
+                                        });
+                                        if render_saved_folder_chips(
+                                            ui,
+                                            "conv_saved",
+                                            saved_folders,
+                                            &mut ms.conv_custom_dir,
+                                            t,
+                                            glass_on,
+                                            glass_op,
+                                        ) {
+                                            action = StudioPaneAction::SavedFoldersChanged;
                                         }
                                     }
-                                });
-                        });
-                    ui.add_space(10.0);
 
-                    // Crisp vertically centered Target / Bitrate / Rate / Channels controls
-                    let wide_conv = ui.available_width() >= 660.0;
-                    if wide_conv {
-                        ui.horizontal(|ui| {
-                            ui.set_height(26.0);
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.label(RichText::new("Format").size(12.0).color(t.secondary));
-                            egui::ComboBox::from_id_salt("conv_fmt_cb")
-                                .selected_text(ms.conv_opts.format.label())
-                                .show_ui(ui, |ui| {
-                                    for f in ConvertFormat::ALL {
-                                        ui.selectable_value(&mut ms.conv_opts.format, *f, f.label());
-                                    }
-                                });
-                            if ms.conv_opts.format.uses_audio_bitrate() {
-                                ui.add_space(8.0);
-                                ui.label(RichText::new("Bitrate").size(12.0).color(t.secondary));
-                                egui::ComboBox::from_id_salt("conv_br_cb")
-                                    .selected_text(ms.conv_opts.bitrate.label())
-                                    .show_ui(ui, |ui| {
-                                        for b in AudioBitrate::ALL {
-                                            ui.selectable_value(
-                                                &mut ms.conv_opts.bitrate,
-                                                *b,
-                                                b.label(),
+                                    // Clean progress + single status line ONLY (zero log console clutter!)
+                                    if cv_snap.active || !cv_snap.status_line.trim().is_empty() {
+                                        ui.add_space(16.0);
+                                        paint_progress_bar(ui, cv_snap.progress, t);
+                                        if !cv_snap.status_line.trim().is_empty() {
+                                            ui.add_space(6.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&cv_snap.status_line)
+                                                        .size(12.0)
+                                                        .color(t.secondary),
+                                                )
+                                                .truncate(),
                                             );
                                         }
-                                    });
-                            }
-                            ui.add_space(8.0);
-                            ui.label(RichText::new("Rate").size(12.0).color(t.secondary));
-                            egui::ComboBox::from_id_salt("conv_sr_cb")
-                                .selected_text(ms.conv_opts.sample_rate.label())
-                                .show_ui(ui, |ui| {
-                                    for sr in SampleRateOption::ALL {
-                                        ui.selectable_value(
-                                            &mut ms.conv_opts.sample_rate,
-                                            *sr,
-                                            sr.label(),
-                                        );
                                     }
-                                });
-                            ui.add_space(8.0);
-                            ui.label(RichText::new("Channels").size(12.0).color(t.secondary));
-                            egui::ComboBox::from_id_salt("conv_ch_cb")
-                                .selected_text(ms.conv_opts.channels.label())
-                                .show_ui(ui, |ui| {
-                                    for ch in ChannelsOption::ALL {
-                                        ui.selectable_value(
-                                            &mut ms.conv_opts.channels,
-                                            *ch,
-                                            ch.label(),
-                                        );
-                                    }
-                                });
-                        });
-                    } else {
-                        ui.horizontal(|ui| {
-                            ui.set_height(26.0);
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.label(RichText::new("Format").size(12.0).color(t.secondary));
-                            egui::ComboBox::from_id_salt("conv_fmt_cb")
-                                .selected_text(ms.conv_opts.format.label())
-                                .show_ui(ui, |ui| {
-                                    for f in ConvertFormat::ALL {
-                                        ui.selectable_value(&mut ms.conv_opts.format, *f, f.label());
-                                    }
-                                });
-                            if ms.conv_opts.format.uses_audio_bitrate() {
-                                ui.add_space(8.0);
-                                ui.label(RichText::new("Bitrate").size(12.0).color(t.secondary));
-                                egui::ComboBox::from_id_salt("conv_br_cb")
-                                    .selected_text(ms.conv_opts.bitrate.label())
-                                    .show_ui(ui, |ui| {
-                                        for b in AudioBitrate::ALL {
-                                            ui.selectable_value(
-                                                &mut ms.conv_opts.bitrate,
-                                                *b,
-                                                b.label(),
-                                            );
-                                        }
-                                    });
-                            }
-                        });
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.set_height(26.0);
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.label(RichText::new("Rate").size(12.0).color(t.secondary));
-                            egui::ComboBox::from_id_salt("conv_sr_cb")
-                                .selected_text(ms.conv_opts.sample_rate.label())
-                                .show_ui(ui, |ui| {
-                                    for sr in SampleRateOption::ALL {
-                                        ui.selectable_value(
-                                            &mut ms.conv_opts.sample_rate,
-                                            *sr,
-                                            sr.label(),
-                                        );
-                                    }
-                                });
-                            ui.add_space(8.0);
-                            ui.label(RichText::new("Channels").size(12.0).color(t.secondary));
-                            egui::ComboBox::from_id_salt("conv_ch_cb")
-                                .selected_text(ms.conv_opts.channels.label())
-                                .show_ui(ui, |ui| {
-                                    for ch in ChannelsOption::ALL {
-                                        ui.selectable_value(
-                                            &mut ms.conv_opts.channels,
-                                            *ch,
-                                            ch.label(),
-                                        );
-                                    }
-                                });
-                        });
-                    }
-                    ui.add_space(8.0);
-
-                    ui.horizontal(|ui| {
-                        ui.set_height(24.0);
-                        ui.spacing_mut().item_spacing.x = 12.0;
-                        ui.checkbox(&mut ms.conv_opts.loudnorm, "Normalize (-14 LUFS)");
-                        ui.checkbox(&mut ms.conv_opts.preserve_metadata, "Keep Metadata");
-                    });
-                    ui.add_space(8.0);
-
-                    ui.horizontal(|ui| {
-                        ui.set_height(28.0);
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.checkbox(&mut ms.conv_same_dir, "Same folder as source");
-                        if !ms.conv_same_dir {
-                            let mut ds = ms.conv_custom_dir.display().to_string();
-                            let edit_w = (ui.available_width() - 96.0).max(120.0);
-                            let conv_dir_resp = ui.add_sized(
-                                Vec2::new(edit_w, 26.0),
-                                egui::TextEdit::singleline(&mut ds)
-                                    .id(Id::new("studio_conv_dir")),
-                            );
-                            if conv_dir_resp.changed()
-                                || theme::attach_text_edit_context_menu(&conv_dir_resp, &mut ds, false)
-                            {
-                                ms.conv_custom_dir = PathBuf::from(ds);
-                            }
-                            if secondary_button(ui, "Browse…", t, glass_on, glass_op).clicked() {
-                                if let Some(p) = pick_folder_dialog(
-                                    "Select Output Folder",
-                                    Some(&ms.conv_custom_dir),
-                                ) {
-                                    ms.conv_custom_dir = p;
+                                    ui.add_space(6.0);
                                 }
                             }
-                        }
-                    });
-                    ui.add_space(10.0);
+                        });
+                },
+            );
 
-                    paint_progress_bar(ui, cv_snap.progress, t);
-                    if !cv_snap.status_line.trim().is_empty() {
-                        ui.add_space(5.0);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&cv_snap.status_line)
-                                    .size(12.0)
-                                    .color(t.secondary),
-                            )
-                            .truncate(),
-                        );
-                    }
-                    ui.add_space(8.0);
-
-                    let log_h = (ui.available_height() - 48.0).max(90.0);
-                    paint_log_console(ui, "conv_log_scroll", log_h, &cv_snap.logs, t);
-
-                    ui.add_space(8.0);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let can_go = !ms.conv_files.is_empty();
-                        let lbl = if ms.conv_files.len() > 1 {
-                            format!("Convert ({})", ms.conv_files.len())
-                        } else {
-                            "Convert".to_string()
-                        };
-                        if primary_button(ui, &lbl, t, can_go, glass_on, glass_op).clicked()
-                            && can_go
-                        {
-                            let mut opts = ms.conv_opts.clone();
-                            opts.output_dir = if ms.conv_same_dir {
-                                None
-                            } else {
-                                Some(ms.conv_custom_dir.clone())
-                            };
-                            let jobs = ms
-                                .conv_files
-                                .iter()
-                                .map(|p| ConvertJobRequest {
-                                    input_path: p.clone(),
-                                    options: opts.clone(),
-                                })
+            // Pinned bottom-right footer bar (NEVER floats in the middle of the window!)
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.set_height(32.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    match ms.tab {
+                        StudioTab::Download => {
+                            let urls: Vec<String> = ms
+                                .urls_input
+                                .lines()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
                                 .collect();
-                            action = StudioPaneAction::StartConversions { jobs };
+                            if primary_button(
+                                ui,
+                                "Download",
+                                t,
+                                !urls.is_empty(),
+                                glass_on,
+                                glass_op,
+                            )
+                            .clicked()
+                                && !urls.is_empty()
+                            {
+                                let jobs = urls
+                                    .into_iter()
+                                    .map(|url| DownloadJobRequest {
+                                        url,
+                                        engine: ms.engine,
+                                        format: ms.format,
+                                        playlist_mode: ms.playlist_mode,
+                                        output_dir: ms.output_dir.clone(),
+                                        embed_metadata: ms.embed_metadata,
+                                        embed_thumbnail: ms.embed_thumbnail,
+                                    })
+                                    .collect();
+                                ms.urls_input.clear();
+                                action = StudioPaneAction::StartDownloads { jobs };
+                            }
+                            if dl_snap.active
+                                && secondary_button(ui, "Cancel", t, glass_on, glass_op).clicked()
+                            {
+                                downloader.cancel_current();
+                            }
                         }
-                        if cv_snap.active
-                            && secondary_button(ui, "Cancel", t, glass_on, glass_op).clicked()
-                        {
-                            converter.cancel_current();
+                        StudioTab::Convert => {
+                            let can_go = !ms.conv_files.is_empty();
+                            let lbl = if ms.conv_files.len() > 1 {
+                                format!("Convert ({})", ms.conv_files.len())
+                            } else {
+                                "Convert".to_string()
+                            };
+                            if primary_button(ui, &lbl, t, can_go, glass_on, glass_op).clicked()
+                                && can_go
+                            {
+                                let mut opts = ms.conv_opts.clone();
+                                opts.output_dir = if ms.conv_same_dir {
+                                    None
+                                } else {
+                                    Some(ms.conv_custom_dir.clone())
+                                };
+                                let jobs = ms
+                                    .conv_files
+                                    .iter()
+                                    .map(|p| ConvertJobRequest {
+                                        input_path: p.clone(),
+                                        options: opts.clone(),
+                                    })
+                                    .collect();
+                                action = StudioPaneAction::StartConversions { jobs };
+                            }
+                            if cv_snap.active
+                                && secondary_button(ui, "Cancel", t, glass_on, glass_op).clicked()
+                            {
+                                converter.cancel_current();
+                            }
                         }
-                    });
-                }
-            }
+                    }
+                });
+            });
         });
 
     action
@@ -3054,29 +3335,4 @@ fn paint_progress_bar(ui: &mut Ui, progress: f32, t: &TahoeTheme) {
             if progress >= 0.999 { t.success } else { t.accent },
         );
     }
-}
-
-fn paint_log_console(ui: &mut Ui, id: &str, max_h: f32, logs: &[String], t: &TahoeTheme) {
-    egui::Frame::new()
-        .fill(t.background.gamma_multiply(0.8))
-        .corner_radius(CornerRadius::same(8))
-        .stroke(Stroke::new(1.0, t.border))
-        .inner_margin(Margin::same(8))
-        .show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt(id)
-                .max_height(max_h)
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    for line in logs {
-                        ui.label(
-                            RichText::new(line)
-                                .monospace()
-                                .size(11.0)
-                                .color(t.secondary),
-                        );
-                    }
-                });
-        });
 }

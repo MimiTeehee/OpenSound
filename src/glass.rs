@@ -246,7 +246,17 @@ mod win_glass {
             // Swallow background erase so Windows/DWM never flashes over our OpenGL surface when
             // Wallpaper Engine invalidates or updates the desktop behind OpenExplorer.
             WM_ERASEBKGND => return LRESULT(1),
-            WM_NCACTIVATE => return LRESULT(1),
+            WM_NCACTIVATE => {
+                // Forward to winit with lParam = -1 so winit updates `is_active` and emits
+                // `WindowEvent::Focused(true/false)` while telling DefWindowProcW NOT to repaint
+                // any classic non-client titlebar/border (zero flash).
+                let orig = ORIG_WNDPROC.load(Ordering::Relaxed);
+                if orig != 0 {
+                    let proc: WNDPROC = std::mem::transmute(orig);
+                    return CallWindowProcW(proc, hwnd, msg, wparam, LPARAM(-1));
+                }
+                return LRESULT(1);
+            }
             // Native Helium/Chrome/Discord-grade HTCAPTION hit-testing for empty sidebar regions:
             // bypasses egui/winit pointer capture completely so OS drag, NyanWM tiling/snapping,
             // double-click-to-maximize, and inactive-window one-gesture drags are 100% native.

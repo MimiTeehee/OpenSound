@@ -119,11 +119,6 @@ pub fn opensound_bin_dir() -> PathBuf {
     crate::config::app_data_dir().join("bin")
 }
 
-/// Location of OpenSound's self-contained tool installer script (`%APPDATA%\OpenSound\install_tools.ps1`).
-pub fn installer_script_path() -> PathBuf {
-    crate::config::app_data_dir().join("install_tools.ps1")
-}
-
 /// Resolves a configured tool command name/path, checking:
 /// 1. Explicit existing file path in `configured`
 /// 2. Portable binary inside `%APPDATA%\OpenSound\bin\<default_name>.exe` (or nested `ffmpeg\bin\`)
@@ -167,9 +162,216 @@ pub fn tool_version_flag(tool_name: &str) -> &'static str {
     }
 }
 
-/// Returns an augmented `PATH` value with `%APPDATA%\OpenSound\bin`, Scoop shims, and WinGet
-/// Links included so child tools (`ffmpeg`, `yt-dlp`, `spotdl`) are found reliably even when
-/// OpenSound was launched by a daemon with an older inherited `PATH`.
+/// Checks live Windows Registry `HKCU\Environment\Path` and `HKLM\...\Environment\Path`
+/// alongside `%APPDATA%\OpenSound\bin`, current process `PATH`, Scoop shims, WinGet Links,
+/// and common Python `Scripts` directories so tools installed via the built-in installer or
+/// external package managers are always discovered immediately without restarting.
+pub fn merge_path_dirs_dedup(candidates: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for dir in candidates {
+        let s = dir.to_string_lossy();
+        let norm = s.trim().trim_matches('"').trim_end_matches(['\\', '/']);
+        if norm.is_empty() {
+            continue;
+        }
+        if !out.iter().any(|existing| {
+            existing
+                .to_string_lossy()
+                .trim_end_matches(['\\', '/'])
+                .eq_ignore_ascii_case(norm)
+        }) {
+            out.push(PathBuf::from(norm));
+        }
+    }
+    out
+}
+
+/// Expands `%VAR%` placeholders using the current process environment (no extra Win32 feature crate).
+pub fn expand_env_vars(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('%') {
+            let name = &after[..end];
+            if !name.is_empty() {
+                if let Ok(val) = std::env::var(name) {
+                    out.push_str(&val);
+                    rest = &after[end + 1..];
+                    continue;
+                }
+            }
+            out.push('%');
+            out.push_str(name);
+            out.push('%');
+            rest = &after[end + 1..];
+        } else {
+            out.push_str(&rest[start..]);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(windows)]
+fn read_registry_path(root: windows::Win32::System::Registry::HKEY, subkey: &str) -> Option<String> {
+    use windows::core::HSTRING;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, KEY_READ, REG_EXPAND_SZ, REG_SZ,
+        REG_VALUE_TYPE,
+    };
+    unsafe {
+        let mut hkey = HKEY::default();
+        let sub_w = HSTRING::from(subkey);
+        if RegOpenKeyExW(root, &sub_w, 0, KEY_READ, &mut hkey).is_err() {
+            return None;
+        }
+        let val_name = HSTRING::from("Path");
+        let mut ty = REG_VALUE_TYPE(0);
+        let mut byte_len: u32 = 0;
+        let q1 = RegQueryValueExW(
+            hkey,
+            &val_name,
+            None,
+            Some(&mut ty),
+            None,
+            Some(&mut byte_len),
+        );
+        if q1.is_err() || byte_len == 0 || (ty != REG_SZ && ty != REG_EXPAND_SZ) {
+            let _ = RegCloseKey(hkey);
+            return None;
+        }
+        let mut buf = vec![0u8; byte_len as usize + 2];
+        let q2 = RegQueryValueExW(
+            hkey,
+            &val_name,
+            None,
+            Some(&mut ty),
+            Some(buf.as_mut_ptr()),
+            Some(&mut byte_len),
+        );
+        let _ = RegCloseKey(hkey);
+        if q2.is_err() {
+            return None;
+        }
+        let u16_slice: Vec<u16> = buf[..byte_len as usize]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let end = u16_slice
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(u16_slice.len());
+        Some(String::from_utf16_lossy(&u16_slice[..end]))
+    }
+}
+
+#[cfg(windows)]
+fn persist_dir_to_user_path(dir: &Path) {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+        KEY_WRITE, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+    };
+
+    let target = dir.to_string_lossy();
+    let target_norm = target.trim().trim_end_matches(['\\', '/']);
+    if target_norm.is_empty() {
+        return;
+    }
+
+    let current_raw = read_registry_path(HKEY_CURRENT_USER, "Environment").unwrap_or_default();
+    let already_present = current_raw
+        .split(';')
+        .map(|s| s.trim().trim_matches('"').trim_end_matches(['\\', '/']))
+        .any(|s| {
+            s.eq_ignore_ascii_case(target_norm)
+                || expand_env_vars(s)
+                    .trim_end_matches(['\\', '/'])
+                    .eq_ignore_ascii_case(target_norm)
+        });
+    if already_present {
+        return;
+    }
+
+    let updated = if current_raw.trim().is_empty() {
+        target_norm.to_string()
+    } else {
+        format!("{};{target_norm}", current_raw.trim_end_matches(';'))
+    };
+
+    unsafe {
+        let mut hkey = HKEY::default();
+        let sub_w = HSTRING::from("Environment");
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            &sub_w,
+            0,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_READ | KEY_WRITE,
+            None,
+            &mut hkey,
+            None,
+        )
+        .is_err()
+        {
+            return;
+        }
+        let val_name = HSTRING::from("Path");
+        let wide: Vec<u16> = updated.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes =
+            std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+        let _ = RegSetValueExW(hkey, &val_name, 0, REG_EXPAND_SZ, Some(bytes));
+        let _ = RegCloseKey(hkey);
+
+        let env_w = HSTRING::from("Environment");
+        let mut _res = 0usize;
+        let _ = SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            WPARAM(0),
+            LPARAM(env_w.as_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            1000,
+            Some(&mut _res),
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn persist_dir_to_user_path(_dir: &Path) {}
+
+fn discover_python_scripts_dirs() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut roots = Vec::new();
+    if let Some(cfg) = dirs::config_dir() {
+        roots.push(cfg.join("Python"));
+    }
+    if let Some(local) = dirs::data_local_dir() {
+        roots.push(local.join("Programs").join("Python"));
+    }
+    for root in roots {
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for ent in entries.flatten() {
+                let scripts = ent.path().join("Scripts");
+                if scripts.is_dir() {
+                    out.push(scripts);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns an augmented `PATH` value with `%APPDATA%\OpenSound\bin`, live Registry User/Machine
+/// `PATH`, Scoop shims, WinGet Links, and Python `Scripts` directories merged & deduplicated.
 pub fn path_env_with_bin_dir() -> std::ffi::OsString {
     let bin_dir = opensound_bin_dir();
     let mut dirs_vec = vec![bin_dir.clone()];
@@ -180,19 +382,36 @@ pub fn path_env_with_bin_dir() -> std::ffi::OsString {
     if let Some(cur) = std::env::var_os("PATH") {
         dirs_vec.extend(std::env::split_paths(&cur));
     }
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+        if let Some(user_p) = read_registry_path(HKEY_CURRENT_USER, "Environment") {
+            let expanded = expand_env_vars(&user_p);
+            dirs_vec.extend(std::env::split_paths(&expanded));
+        }
+        if let Some(sys_p) = read_registry_path(
+            HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        ) {
+            let expanded = expand_env_vars(&sys_p);
+            dirs_vec.extend(std::env::split_paths(&expanded));
+        }
+    }
     if let Some(home) = dirs::home_dir() {
         let scoop = home.join("scoop").join("shims");
-        if scoop.is_dir() && !dirs_vec.contains(&scoop) {
+        if scoop.is_dir() {
             dirs_vec.push(scoop);
         }
     }
     if let Some(local) = dirs::data_local_dir() {
         let winget = local.join("Microsoft").join("WinGet").join("Links");
-        if winget.is_dir() && !dirs_vec.contains(&winget) {
+        if winget.is_dir() {
             dirs_vec.push(winget);
         }
     }
-    std::env::join_paths(dirs_vec).unwrap_or_else(|_| bin_dir.into_os_string())
+    dirs_vec.extend(discover_python_scripts_dirs());
+    let dedup = merge_path_dirs_dedup(dirs_vec);
+    std::env::join_paths(dedup).unwrap_or_else(|_| bin_dir.into_os_string())
 }
 
 fn check_cmd(cmd: &str, version_flag: &str) -> bool {
@@ -230,15 +449,6 @@ pub enum InstallToolTarget {
 }
 
 impl InstallToolTarget {
-    pub fn ps_arg(self) -> &'static str {
-        match self {
-            Self::AllMissing => "All",
-            Self::Ffmpeg => "FFmpeg",
-            Self::YtDlp => "YtDlp",
-            Self::SpotDl => "SpotDl",
-        }
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             Self::AllMissing => "Missing Tools",
@@ -249,317 +459,515 @@ impl InstallToolTarget {
     }
 }
 
-/// Win32 `CREATE_NEW_CONSOLE` flag used when launching a visible PowerShell fallback window.
-pub const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-/// Win32 `CREATE_NO_WINDOW` flag (used only for silent background probes, NEVER for the visible installer!).
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// Returns the concrete list of individual tools to install for `target` given `status`.
+pub fn targets_to_install(target: InstallToolTarget, status: &ToolStatus) -> Vec<InstallToolTarget> {
+    match target {
+        InstallToolTarget::Ffmpeg => vec![InstallToolTarget::Ffmpeg],
+        InstallToolTarget::YtDlp => vec![InstallToolTarget::YtDlp],
+        InstallToolTarget::SpotDl => vec![InstallToolTarget::SpotDl],
+        InstallToolTarget::AllMissing => {
+            let mut out = Vec::new();
+            if !status.ffmpeg_ok {
+                out.push(InstallToolTarget::Ffmpeg);
+            }
+            if !status.ytdlp_ok {
+                out.push(InstallToolTarget::YtDlp);
+            }
+            if !status.spotdl_ok {
+                out.push(InstallToolTarget::SpotDl);
+            }
+            out
+        }
+    }
+}
 
-/// Checks if an executable exists on the current `PATH` without spawning any child process.
-pub fn find_executable_in_path(exe_name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(exe_name);
-        if candidate.is_file() {
-            return Some(candidate);
+/// Parses GitHub's `/repos/spotDL/spotify-downloader/releases/latest` JSON and picks the best
+/// Windows `.exe` asset URL (`*win64.exe` -> `*win32.exe` -> any `*.exe`).
+pub fn parse_spotdl_windows_exe_url(json_str: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(json_str).ok()?;
+    let assets = val.get("assets")?.as_array()?;
+    let mut best: Option<(i32, String)> = None;
+    for asset in assets {
+        let Some(name) = asset.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(url) = asset.get("browser_download_url").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let lc = name.to_ascii_lowercase();
+        if !lc.ends_with(".exe") || !url.starts_with("https://") {
+            continue;
+        }
+        let score = if lc.contains("win64") {
+            3
+        } else if lc.contains("win32") {
+            2
+        } else {
+            1
+        };
+        if best.as_ref().is_none_or(|(s, _)| score > *s) {
+            best = Some((score, url.to_string()));
+        }
+    }
+    best.map(|(_, u)| u)
+}
+
+#[cfg(windows)]
+fn winhttp_download_to_file(
+    url: &str,
+    dest_path: &Path,
+    mut on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::io::Write;
+    use windows::core::{w, HSTRING, PCWSTR};
+    use windows::Win32::Networking::WinHttp::*;
+
+    let (secure, host, port, path_q) = crate::metadata_lookup::parse_http_url(url)?;
+    let part_path = dest_path.with_extension("part");
+    if let Some(parent) = dest_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    unsafe {
+        let session = WinHttpOpen(
+            w!("OpenSound/1.0"),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
+        if session.is_null() {
+            return Err("WinHttpOpen failed".to_string());
+        }
+        let host_w = HSTRING::from(host);
+        let conn = WinHttpConnect(session, PCWSTR(host_w.as_ptr()), port, 0);
+        if conn.is_null() {
+            let _ = WinHttpCloseHandle(session);
+            return Err("WinHttpConnect failed".to_string());
+        }
+        let path_w = HSTRING::from(path_q);
+        let flags = if secure {
+            WINHTTP_FLAG_SECURE
+        } else {
+            WINHTTP_OPEN_REQUEST_FLAGS(0)
+        };
+        let req = WinHttpOpenRequest(
+            conn,
+            w!("GET"),
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            flags,
+        );
+        if req.is_null() {
+            let _ = WinHttpCloseHandle(conn);
+            let _ = WinHttpCloseHandle(session);
+            return Err("WinHttpOpenRequest failed".to_string());
+        }
+
+        let _ = WinHttpSetTimeouts(req, 15_000, 15_000, 30_000, 120_000);
+        let headers = HSTRING::from("Accept: */*\r\n");
+        let send_ok = WinHttpSendRequest(req, Some(headers.as_wide()), None, 0, 0, 0).is_ok();
+
+        let res = if send_ok && WinHttpReceiveResponse(req, std::ptr::null_mut()).is_ok() {
+            let mut status_code: u32 = 0;
+            let mut status_len = std::mem::size_of::<u32>() as u32;
+            let _ = WinHttpQueryHeaders(
+                req,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some(&mut status_code as *mut u32 as *mut c_void),
+                &mut status_len,
+                std::ptr::null_mut(),
+            );
+            if !(200..300).contains(&status_code) {
+                Err(format!("Download returned HTTP {status_code}"))
+            } else {
+                let mut total_bytes: Option<u64> = None;
+                let mut len_buf = [0u16; 64];
+                let mut len_bytes = (len_buf.len() * 2) as u32;
+                if WinHttpQueryHeaders(
+                    req,
+                    WINHTTP_QUERY_CONTENT_LENGTH,
+                    PCWSTR::null(),
+                    Some(len_buf.as_mut_ptr() as *mut c_void),
+                    &mut len_bytes,
+                    std::ptr::null_mut(),
+                )
+                .is_ok()
+                {
+                    let n = (len_bytes as usize / 2).min(len_buf.len());
+                    let s = String::from_utf16_lossy(&len_buf[..n]);
+                    if let Ok(parsed) = s.trim_matches('\0').trim().parse::<u64>() {
+                        if parsed > 0 {
+                            total_bytes = Some(parsed);
+                        }
+                    }
+                }
+
+                let mut file = std::fs::File::create(&part_path)
+                    .map_err(|e| format!("Could not create temp file: {e}"))?;
+                let mut downloaded: u64 = 0;
+                let mut buf = vec![0u8; 64 * 1024];
+                let mut write_err: Option<String> = None;
+
+                loop {
+                    let mut avail: u32 = 0;
+                    if WinHttpQueryDataAvailable(req, &mut avail).is_err() || avail == 0 {
+                        break;
+                    }
+                    let mut remaining = avail as usize;
+                    while remaining > 0 {
+                        let to_read = remaining.min(buf.len()) as u32;
+                        let mut read_n: u32 = 0;
+                        if WinHttpReadData(
+                            req,
+                            buf.as_mut_ptr() as *mut c_void,
+                            to_read,
+                            &mut read_n,
+                        )
+                        .is_err()
+                            || read_n == 0
+                        {
+                            break;
+                        }
+                        if let Err(e) = file.write_all(&buf[..read_n as usize]) {
+                            write_err = Some(format!("Disk write failed: {e}"));
+                            break;
+                        }
+                        downloaded += read_n as u64;
+                        remaining = remaining.saturating_sub(read_n as usize);
+                        on_progress(downloaded, total_bytes);
+                    }
+                    if write_err.is_some() {
+                        break;
+                    }
+                }
+                let _ = file.flush();
+                drop(file);
+
+                if let Some(e) = write_err {
+                    let _ = std::fs::remove_file(&part_path);
+                    Err(e)
+                } else if downloaded < 65_536 {
+                    let _ = std::fs::remove_file(&part_path);
+                    Err(format!("Downloaded file too small ({downloaded} bytes)"))
+                } else {
+                    if dest_path.exists() {
+                        let _ = std::fs::remove_file(dest_path);
+                    }
+                    std::fs::rename(&part_path, dest_path)
+                        .map_err(|e| format!("Failed to finalize download: {e}"))
+                }
+            }
+        } else {
+            Err("Network download request failed".to_string())
+        };
+
+        let _ = WinHttpCloseHandle(req);
+        let _ = WinHttpCloseHandle(conn);
+        let _ = WinHttpCloseHandle(session);
+        res
+    }
+}
+
+#[cfg(not(windows))]
+fn winhttp_download_to_file(
+    _url: &str,
+    _dest_path: &Path,
+    _on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<(), String> {
+    Err("Built-in tool installer requires Windows WinHTTP".to_string())
+}
+
+#[cfg(windows)]
+fn winhttp_get_json_ua(url: &str) -> Result<String, String> {
+    use std::ffi::c_void;
+    use windows::core::{w, HSTRING, PCWSTR};
+    use windows::Win32::Networking::WinHttp::*;
+
+    let (secure, host, port, path_q) = crate::metadata_lookup::parse_http_url(url)?;
+    unsafe {
+        let session = WinHttpOpen(
+            w!("OpenSound/1.0"),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
+        if session.is_null() {
+            return Err("WinHttpOpen failed".to_string());
+        }
+        let host_w = HSTRING::from(host);
+        let conn = WinHttpConnect(session, PCWSTR(host_w.as_ptr()), port, 0);
+        if conn.is_null() {
+            let _ = WinHttpCloseHandle(session);
+            return Err("WinHttpConnect failed".to_string());
+        }
+        let path_w = HSTRING::from(path_q);
+        let flags = if secure {
+            WINHTTP_FLAG_SECURE
+        } else {
+            WINHTTP_OPEN_REQUEST_FLAGS(0)
+        };
+        let req = WinHttpOpenRequest(
+            conn,
+            w!("GET"),
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            flags,
+        );
+        if req.is_null() {
+            let _ = WinHttpCloseHandle(conn);
+            let _ = WinHttpCloseHandle(session);
+            return Err("WinHttpOpenRequest failed".to_string());
+        }
+        let _ = WinHttpSetTimeouts(req, 10_000, 10_000, 15_000, 20_000);
+        let headers = HSTRING::from("Accept: application/vnd.github+json\r\n");
+        let send_ok = WinHttpSendRequest(req, Some(headers.as_wide()), None, 0, 0, 0).is_ok();
+        let res = if send_ok && WinHttpReceiveResponse(req, std::ptr::null_mut()).is_ok() {
+            let mut status_code: u32 = 0;
+            let mut status_len = std::mem::size_of::<u32>() as u32;
+            let _ = WinHttpQueryHeaders(
+                req,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some(&mut status_code as *mut u32 as *mut c_void),
+                &mut status_len,
+                std::ptr::null_mut(),
+            );
+            if !(200..300).contains(&status_code) {
+                Err(format!("GitHub API returned HTTP {status_code}"))
+            } else {
+                let mut out = Vec::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    let mut avail: u32 = 0;
+                    if WinHttpQueryDataAvailable(req, &mut avail).is_err() || avail == 0 {
+                        break;
+                    }
+                    let to_read = (avail as usize).min(buf.len()) as u32;
+                    let mut read_n: u32 = 0;
+                    if WinHttpReadData(req, buf.as_mut_ptr() as *mut c_void, to_read, &mut read_n)
+                        .is_err()
+                        || read_n == 0
+                    {
+                        break;
+                    }
+                    if out.len() + read_n as usize > 4 * 1024 * 1024 {
+                        break;
+                    }
+                    out.extend_from_slice(&buf[..read_n as usize]);
+                }
+                String::from_utf8(out).map_err(|_| "Invalid UTF-8 from GitHub API".to_string())
+            }
+        } else {
+            Err("GitHub API request failed".to_string())
+        };
+        let _ = WinHttpCloseHandle(req);
+        let _ = WinHttpCloseHandle(conn);
+        let _ = WinHttpCloseHandle(session);
+        res
+    }
+}
+
+#[cfg(not(windows))]
+fn winhttp_get_json_ua(_url: &str) -> Result<String, String> {
+    Err("Built-in tool installer requires Windows WinHTTP".to_string())
+}
+
+fn find_file_recursive(dir: &Path, filename_ci: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if p.is_dir() {
+            if let Some(found) = find_file_recursive(&p, filename_ci) {
+                return Some(found);
+            }
+        } else if p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(filename_ci))
+        {
+            return Some(p);
         }
     }
     None
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TerminalLaunchSpec {
-    pub program: String,
-    pub args: Vec<String>,
-    pub creation_flags: u32,
-    pub uses_wt: bool,
-}
-
-/// Builds the command specification to launch `install_tools.ps1` inside a REAL visible terminal window.
-/// Prefers Windows Terminal (`wt.exe -w new <pwsh|powershell> -NoExit ...`), falling back to
-/// `pwsh.exe` or `powershell.exe` with `CREATE_NEW_CONSOLE` (`0x0000_0010`) — NEVER `CREATE_NO_WINDOW`!
-pub fn build_terminal_installer_spec(
-    script_path: &Path,
-    target: InstallToolTarget,
-    done_file: &Path,
-    pid_file: &Path,
-    has_wt: bool,
-    has_pwsh: bool,
-) -> TerminalLaunchSpec {
-    let shell = if has_pwsh {
-        "pwsh.exe"
-    } else {
-        "powershell.exe"
-    };
-    let script_str = script_path.to_string_lossy().into_owned();
-    let done_str = done_file.to_string_lossy().into_owned();
-    let pid_str = pid_file.to_string_lossy().into_owned();
-
-    if has_wt {
-        TerminalLaunchSpec {
-            program: "wt.exe".to_string(),
-            args: vec![
-                "-w".into(),
-                "new".into(),
-                shell.into(),
-                "-NoExit".into(),
-                "-ExecutionPolicy".into(),
-                "Bypass".into(),
-                "-File".into(),
-                script_str,
-                "-Target".into(),
-                target.ps_arg().into(),
-                "-DoneFile".into(),
-                done_str,
-                "-PidFile".into(),
-                pid_str,
-            ],
-            creation_flags: 0,
-            uses_wt: true,
-        }
-    } else {
-        TerminalLaunchSpec {
-            program: shell.to_string(),
-            args: vec![
-                "-NoExit".into(),
-                "-ExecutionPolicy".into(),
-                "Bypass".into(),
-                "-File".into(),
-                script_str,
-                "-Target".into(),
-                target.ps_arg().into(),
-                "-DoneFile".into(),
-                done_str,
-                "-PidFile".into(),
-                pid_str,
-            ],
-            creation_flags: CREATE_NEW_CONSOLE,
-            uses_wt: false,
-        }
-    }
-}
-
 #[cfg(windows)]
-fn is_pid_alive(pid: u32) -> bool {
-    use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
-    use windows::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+fn extract_zip_with_tar(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let _ = std::fs::remove_dir_all(dest_dir);
+    std::fs::create_dir_all(dest_dir).map_err(|e| format!("Could not create extract dir: {e}"))?;
+    let tar_exe = Path::new(r"C:\Windows\System32\tar.exe");
+    let prog = if tar_exe.is_file() {
+        tar_exe.to_string_lossy().into_owned()
+    } else {
+        "tar.exe".to_string()
     };
-    if pid == 0 {
-        return false;
-    }
-    unsafe {
-        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return false;
-        };
-        let mut exit_code: u32 = 0;
-        let ok = GetExitCodeProcess(handle, &mut exit_code).is_ok();
-        let _ = CloseHandle(handle);
-        ok && exit_code == STILL_ACTIVE.0 as u32
+    let status = Command::new(prog)
+        .args([
+            "-xf",
+            &zip_path.to_string_lossy(),
+            "-C",
+            &dest_dir.to_string_lossy(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000)
+        .status()
+        .map_err(|e| format!("Could not run tar.exe: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("Failed to extract FFmpeg archive".to_string())
     }
 }
 
 #[cfg(not(windows))]
-fn is_pid_alive(_pid: u32) -> bool {
-    false
+fn extract_zip_with_tar(_zip_path: &Path, _dest_dir: &Path) -> Result<(), String> {
+    Err("FFmpeg zip extraction requires Windows".to_string())
 }
 
-/// Generates OpenSound's self-contained PowerShell installer script (`install_tools.ps1`).
-/// Prefers `winget` (`Gyan.FFmpeg`, `yt-dlp.yt-dlp`), falls back to `scoop`, `pip install -U spotdl`,
-/// or direct official GitHub release downloads into `bin_dir` (`%APPDATA%\OpenSound\bin`).
-pub fn generate_installer_script(bin_dir: &Path) -> String {
-    let bin_str = bin_dir.display().to_string().replace('\'', "''");
-    format!(
-        r#"param(
-    [ValidateSet("All", "FFmpeg", "YtDlp", "SpotDl")]
-    [string]$Target = "All",
-    [string]$DoneFile = "",
-    [string]$PidFile = ""
-)
+fn format_dl_progress(label: &str, downloaded: u64, total: Option<u64>) -> (f32, String) {
+    let mb_dl = downloaded as f64 / (1024.0 * 1024.0);
+    if let Some(tot) = total.filter(|&t| t > 0) {
+        let frac = (downloaded as f32 / tot as f32).clamp(0.0, 1.0);
+        let mb_tot = tot as f64 / (1024.0 * 1024.0);
+        (
+            frac,
+            format!("Downloading {label} {:.0}% ({mb_dl:.1} / {mb_tot:.1} MB)…", frac * 100.0),
+        )
+    } else {
+        (0.35, format!("Downloading {label} ({mb_dl:.1} MB)…"))
+    }
+}
 
-$ErrorActionPreference = "Continue"
-$ProgressPreference = "SilentlyContinue"
-$BinDir = '{bin_str}'
-New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
-$env:PATH = "$BinDir;$env:PATH"
+fn install_single_tool_native(
+    tool: InstallToolTarget,
+    bin_dir: &Path,
+    idx: usize,
+    total_tools: usize,
+    snap: &Arc<Mutex<InstallUiSnapshot>>,
+    ctx: &eframe::egui::Context,
+) -> Result<(), String> {
+    let step_base = idx as f32 / total_tools.max(1) as f32;
+    let step_span = 1.0 / total_tools.max(1) as f32;
+    let update = |local_frac: f32, line: String| {
+        if let Ok(mut s) = snap.lock() {
+            s.progress = (step_base + local_frac.clamp(0.0, 1.0) * step_span).clamp(0.0, 1.0);
+            s.status_line = line;
+        }
+        ctx.request_repaint();
+    };
 
-if ($PidFile) {{
-    try {{ Set-Content -Path $PidFile -Value "$PID" -Force }} catch {{}}
-}}
-
-function Mark-Done {{
-    if ($DoneFile) {{
-        try {{ Set-Content -Path $DoneFile -Value "done" -Force }} catch {{}}
-    }}
-}}
-
-function Test-Tool([string]$Name) {{
-    if (Test-Path (Join-Path $BinDir "$Name.exe")) {{ return $true }}
-    return [bool](Get-Command $Name -ErrorAction SilentlyContinue)
-}}
-
-function Refresh-ProcessPath {{
-    $machine = [Environment]::GetEnvironmentVariable("Path", "Machine")
-    $user = [Environment]::GetEnvironmentVariable("Path", "User")
-    $env:PATH = "$BinDir;$user;$machine"
-}}
-
-function Install-FFmpeg {{
-    if (Test-Tool "ffmpeg") {{
-        Write-Host "[FFmpeg] Already installed." -ForegroundColor Green
-        return
-    }}
-    Write-Host ""
-    Write-Host "=== Installing FFmpeg ===" -ForegroundColor Cyan
-    if (Get-Command winget -ErrorAction SilentlyContinue) {{
-        Write-Host "Running: winget install --id Gyan.FFmpeg -e"
-        & winget install --id Gyan.FFmpeg -e --accept-source-agreements --accept-package-agreements
-        Refresh-ProcessPath
-        if (Test-Tool "ffmpeg") {{
-            Write-Host "[FFmpeg] Installed via winget." -ForegroundColor Green
-            return
-        }}
-    }}
-    if (Get-Command scoop -ErrorAction SilentlyContinue) {{
-        Write-Host "Running: scoop install ffmpeg"
-        & scoop install ffmpeg
-        Refresh-ProcessPath
-        if (Test-Tool "ffmpeg") {{
-            Write-Host "[FFmpeg] Installed via scoop." -ForegroundColor Green
-            return
-        }}
-    }}
-    Write-Host "Downloading official FFmpeg release to $BinDir..."
-    try {{
-        $zip = Join-Path $env:TEMP "opensound_ffmpeg.zip"
-        $ext = Join-Path $env:TEMP "opensound_ffmpeg_extract"
-        $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
-        Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
-        if (Test-Path $ext) {{ Remove-Item -Recurse -Force $ext }}
-        Write-Host "Extracting ffmpeg.exe and ffprobe.exe..."
-        Expand-Archive -Path $zip -DestinationPath $ext -Force
-        Get-ChildItem -Path $ext -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1 | ForEach-Object {{
-            Copy-Item $_.FullName -Destination (Join-Path $BinDir "ffmpeg.exe") -Force
-        }}
-        Get-ChildItem -Path $ext -Recurse -Filter "ffprobe.exe" | Select-Object -First 1 | ForEach-Object {{
-            Copy-Item $_.FullName -Destination (Join-Path $BinDir "ffprobe.exe") -Force
-        }}
-        Remove-Item -Force $zip -ErrorAction SilentlyContinue
-        Remove-Item -Recurse -Force $ext -ErrorAction SilentlyContinue
-        Write-Host "[FFmpeg] Installed to $BinDir." -ForegroundColor Green
-    }} catch {{
-        Write-Host "[FFmpeg] Download failed: $_" -ForegroundColor Red
-    }}
-}}
-
-function Install-YtDlp {{
-    if (Test-Tool "yt-dlp") {{
-        Write-Host "[yt-dlp] Already installed." -ForegroundColor Green
-        return
-    }}
-    Write-Host ""
-    Write-Host "=== Installing yt-dlp ===" -ForegroundColor Cyan
-    if (Get-Command winget -ErrorAction SilentlyContinue) {{
-        Write-Host "Running: winget install --id yt-dlp.yt-dlp -e"
-        & winget install --id yt-dlp.yt-dlp -e --accept-source-agreements --accept-package-agreements
-        Refresh-ProcessPath
-        if (Test-Tool "yt-dlp") {{
-            Write-Host "[yt-dlp] Installed via winget." -ForegroundColor Green
-            return
-        }}
-    }}
-    if (Get-Command scoop -ErrorAction SilentlyContinue) {{
-        Write-Host "Running: scoop install yt-dlp"
-        & scoop install yt-dlp
-        Refresh-ProcessPath
-        if (Test-Tool "yt-dlp") {{
-            Write-Host "[yt-dlp] Installed via scoop." -ForegroundColor Green
-            return
-        }}
-    }}
-    Write-Host "Downloading yt-dlp.exe to $BinDir..."
-    try {{
-        $dst = Join-Path $BinDir "yt-dlp.exe"
-        Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile $dst -UseBasicParsing
-        Write-Host "[yt-dlp] Downloaded to $dst." -ForegroundColor Green
-    }} catch {{
-        Write-Host "[yt-dlp] Download failed: $_" -ForegroundColor Red
-    }}
-}}
-
-function Install-SpotDl {{
-    if (Test-Tool "spotdl") {{
-        Write-Host "[spotDL] Already installed." -ForegroundColor Green
-        return
-    }}
-    Write-Host ""
-    Write-Host "=== Installing spotDL ===" -ForegroundColor Cyan
-    if (Get-Command pip -ErrorAction SilentlyContinue) {{
-        Write-Host "Running: pip install -U spotdl"
-        & pip install -U spotdl
-        Refresh-ProcessPath
-        if (Test-Tool "spotdl") {{
-            Write-Host "[spotDL] Installed via pip." -ForegroundColor Green
-            return
-        }}
-    }} elseif (Get-Command py -ErrorAction SilentlyContinue) {{
-        Write-Host "Running: py -m pip install -U spotdl"
-        & py -m pip install -U spotdl
-        Refresh-ProcessPath
-        if (Test-Tool "spotdl") {{
-            Write-Host "[spotDL] Installed via py -m pip." -ForegroundColor Green
-            return
-        }}
-    }} elseif (Get-Command python -ErrorAction SilentlyContinue) {{
-        Write-Host "Running: python -m pip install -U spotdl"
-        & python -m pip install -U spotdl
-        Refresh-ProcessPath
-        if (Test-Tool "spotdl") {{
-            Write-Host "[spotDL] Installed via python -m pip." -ForegroundColor Green
-            return
-        }}
-    }}
-    Write-Host "Downloading spotDL GitHub release to $BinDir..."
-    try {{
-        $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/spotDL/spotify-downloader/releases/latest" -UseBasicParsing
-        $asset = $rel.assets | Where-Object {{ $_.name -like "*win32.exe" -or $_.name -like "*win64.exe" -or $_.name -like "*.exe" }} | Select-Object -First 1
-        if ($asset) {{
-            $dst = Join-Path $BinDir "spotdl.exe"
-            Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $dst -UseBasicParsing
-            Write-Host "[spotDL] Downloaded to $dst." -ForegroundColor Green
-            return
-        }}
-    }} catch {{
-        Write-Host "[spotDL] GitHub download failed: $_" -ForegroundColor Red
-    }}
-    Write-Host "[spotDL] Install Python 3 and run 'pip install -U spotdl' if still missing." -ForegroundColor Yellow
-}}
-
-Write-Host "OpenSound Tool Installer (Target: $Target)" -ForegroundColor White
-Write-Host "Install directory: $BinDir" -ForegroundColor DarkGray
-try {{
-    switch ($Target) {{
-        "FFmpeg" {{ Install-FFmpeg }}
-        "YtDlp"  {{ Install-YtDlp }}
-        "SpotDl" {{ Install-SpotDl }}
-        "All"    {{ Install-FFmpeg; Install-YtDlp; Install-SpotDl }}
-    }}
-}} finally {{
-    Mark-Done
-}}
-
-Write-Host ""
-Write-Host "Done — you can close this window." -ForegroundColor Green
-Read-Host "Press Enter to close"
-"#
-    )
+    match tool {
+        InstallToolTarget::YtDlp => {
+            update(0.02, "Downloading yt-dlp…".to_string());
+            let dst = bin_dir.join("yt-dlp.exe");
+            winhttp_download_to_file(
+                "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
+                &dst,
+                |dl, tot| {
+                    let (f, msg) = format_dl_progress("yt-dlp", dl, tot);
+                    update(f, msg);
+                },
+            )?;
+            update(1.0, "Installed yt-dlp.".to_string());
+            Ok(())
+        }
+        InstallToolTarget::Ffmpeg => {
+            let zip_path = bin_dir.join("_ffmpeg_download.zip");
+            let ext_dir = bin_dir.join("_ffmpeg_extract");
+            let urls = [
+                "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+                "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+            ];
+            let mut last_err = String::new();
+            let mut dl_ok = false;
+            for url in urls {
+                update(0.02, "Downloading FFmpeg…".to_string());
+                match winhttp_download_to_file(url, &zip_path, |dl, tot| {
+                    let (f, msg) = format_dl_progress("FFmpeg", dl, tot);
+                    update(f * 0.85, msg);
+                }) {
+                    Ok(()) => {
+                        dl_ok = true;
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = e;
+                    }
+                }
+            }
+            if !dl_ok {
+                return Err(format!("FFmpeg download failed: {last_err}"));
+            }
+            update(0.88, "Extracting FFmpeg…".to_string());
+            let extract_res = extract_zip_with_tar(&zip_path, &ext_dir);
+            if let Err(e) = extract_res {
+                let _ = std::fs::remove_file(&zip_path);
+                let _ = std::fs::remove_dir_all(&ext_dir);
+                return Err(e);
+            }
+            let ff_src = find_file_recursive(&ext_dir, "ffmpeg.exe");
+            let fp_src = find_file_recursive(&ext_dir, "ffprobe.exe");
+            if let Some(src) = ff_src {
+                let dst = bin_dir.join("ffmpeg.exe");
+                if dst.exists() {
+                    let _ = std::fs::remove_file(&dst);
+                }
+                std::fs::copy(&src, &dst)
+                    .map_err(|e| format!("Could not copy ffmpeg.exe: {e}"))?;
+            } else {
+                let _ = std::fs::remove_file(&zip_path);
+                let _ = std::fs::remove_dir_all(&ext_dir);
+                return Err("ffmpeg.exe was not found inside the archive".to_string());
+            }
+            if let Some(src) = fp_src {
+                let dst = bin_dir.join("ffprobe.exe");
+                if dst.exists() {
+                    let _ = std::fs::remove_file(&dst);
+                }
+                let _ = std::fs::copy(&src, &dst);
+            }
+            let _ = std::fs::remove_file(&zip_path);
+            let _ = std::fs::remove_dir_all(&ext_dir);
+            update(1.0, "Installed FFmpeg.".to_string());
+            Ok(())
+        }
+        InstallToolTarget::SpotDl => {
+            update(0.02, "Finding latest spotDL release…".to_string());
+            let json = winhttp_get_json_ua(
+                "https://api.github.com/repos/spotDL/spotify-downloader/releases/latest",
+            )?;
+            let exe_url = parse_spotdl_windows_exe_url(&json)
+                .ok_or_else(|| "No Windows spotDL binary found in latest release".to_string())?;
+            let dst = bin_dir.join("spotdl.exe");
+            winhttp_download_to_file(&exe_url, &dst, |dl, tot| {
+                let (f, msg) = format_dl_progress("spotDL", dl, tot);
+                update(f, msg);
+            })?;
+            update(1.0, "Installed spotDL.".to_string());
+            Ok(())
+        }
+        InstallToolTarget::AllMissing => Ok(()),
+    }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct InstallUiSnapshot {
     pub active: bool,
     pub target_label: String,
+    pub progress: f32,
     pub status_line: String,
-    pub logs: Vec<String>,
+    pub last_error: Option<String>,
     pub completed_gen: u64,
 }
 
@@ -578,7 +986,12 @@ impl ToolInstaller {
         }
     }
 
-    pub fn start_install(&self, target: InstallToolTarget, ctx: &eframe::egui::Context) -> bool {
+    pub fn start_install(
+        &self,
+        target: InstallToolTarget,
+        current_status: ToolStatus,
+        ctx: &eframe::egui::Context,
+    ) -> bool {
         if self
             .running
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -586,30 +999,33 @@ impl ToolInstaller {
         {
             return false;
         }
-        let data_dir = crate::config::app_data_dir();
         let bin_dir = opensound_bin_dir();
-        let script_path = installer_script_path();
-        let done_path = data_dir.join("install_tools.done");
-        let pid_path = data_dir.join("install_tools.pid");
-        let _ = std::fs::create_dir_all(&data_dir);
-        let _ = std::fs::create_dir_all(&bin_dir);
-        let _ = std::fs::remove_file(&done_path);
-        let _ = std::fs::remove_file(&pid_path);
-
-        let script_body = generate_installer_script(&bin_dir);
-        if let Err(e) = std::fs::write(&script_path, script_body) {
+        if let Err(e) = std::fs::create_dir_all(&bin_dir) {
             if let Ok(mut s) = self.snap.lock() {
+                s.last_error = Some(format!("Cannot create {}: {e}", bin_dir.display()));
                 s.status_line = format!("Installer error: {e}");
             }
             self.running.store(false, Ordering::SeqCst);
             return false;
         }
 
+        let plan = targets_to_install(target, &current_status);
+        let plan = if plan.is_empty() {
+            vec![
+                InstallToolTarget::Ffmpeg,
+                InstallToolTarget::YtDlp,
+                InstallToolTarget::SpotDl,
+            ]
+        } else {
+            plan
+        };
+
         if let Ok(mut s) = self.snap.lock() {
             s.active = true;
             s.target_label = target.label().to_string();
-            s.status_line = format!("Installing {} in terminal…", target.label());
-            s.logs.clear();
+            s.progress = 0.0;
+            s.last_error = None;
+            s.status_line = format!("Preparing {}…", target.label());
         }
         ctx.request_repaint();
 
@@ -621,99 +1037,28 @@ impl ToolInstaller {
         thread::Builder::new()
             .name("opensound-tool-installer".into())
             .spawn(move || {
-                #[cfg(windows)]
-                use std::os::windows::process::CommandExt;
-
-                let has_wt = find_executable_in_path("wt.exe").is_some();
-                let has_pwsh = find_executable_in_path("pwsh.exe").is_some();
-                let primary_spec = build_terminal_installer_spec(
-                    &script_path,
-                    target,
-                    &done_path,
-                    &pid_path,
-                    has_wt,
-                    has_pwsh,
-                );
-
-                let spawn_spec = |spec: &TerminalLaunchSpec| -> std::io::Result<Child> {
-                    let mut cmd = Command::new(&spec.program);
-                    cmd.args(&spec.args);
-                    // NEVER pipe stdio or pass CREATE_NO_WINDOW — keep the terminal visible & live!
-                    #[cfg(windows)]
-                    if spec.creation_flags != 0 {
-                        debug_assert_ne!(spec.creation_flags, CREATE_NO_WINDOW);
-                        cmd.creation_flags(spec.creation_flags);
-                    }
-                    cmd.spawn()
-                };
-
-                let launched: Result<(Child, bool), std::io::Error> = match spawn_spec(&primary_spec)
-                {
-                    Ok(child) => Ok((child, primary_spec.uses_wt)),
-                    Err(_) if primary_spec.uses_wt => {
-                        let fallback = build_terminal_installer_spec(
-                            &script_path,
-                            target,
-                            &done_path,
-                            &pid_path,
-                            false,
-                            has_pwsh,
-                        );
-                        spawn_spec(&fallback).map(|c| (c, false))
-                    }
-                    Err(e) => Err(e),
-                };
-
-                match launched {
-                    Ok((mut child, uses_wt)) => {
-                        let start = std::time::Instant::now();
-                        let max_wait = std::time::Duration::from_secs(15 * 60);
-                        let mut tracked_pid: Option<u32> = None;
-
-                        loop {
-                            if done_path.is_file() {
-                                break;
-                            }
-                            if start.elapsed() > max_wait {
-                                break;
-                            }
-                            if !uses_wt {
-                                if let Ok(Some(_)) = child.try_wait() {
-                                    break;
-                                }
-                            } else {
-                                // `wt.exe` hands off to Windows Terminal and exits immediately;
-                                // track the script's PowerShell PID so closing the tab early also ends cleanly.
-                                let _ = child.try_wait();
-                                if tracked_pid.is_none() {
-                                    if let Ok(raw) = std::fs::read_to_string(&pid_path) {
-                                        tracked_pid = raw.trim().parse::<u32>().ok();
-                                    }
-                                }
-                                if let Some(pid) = tracked_pid {
-                                    if !is_pid_alive(pid) {
-                                        break;
-                                    }
-                                } else if start.elapsed() > std::time::Duration::from_secs(20) {
-                                    break;
-                                }
-                            }
-                            thread::sleep(std::time::Duration::from_millis(350));
-                        }
-                    }
-                    Err(e) => {
-                        if let Ok(mut s) = snap_arc.lock() {
-                            s.status_line = format!("Could not open terminal: {e}");
-                        }
+                let total = plan.len();
+                let mut errors: Vec<String> = Vec::new();
+                for (idx, tool) in plan.into_iter().enumerate() {
+                    if let Err(e) =
+                        install_single_tool_native(tool, &bin_dir, idx, total, &snap_arc, &ctx)
+                    {
+                        errors.push(format!("{}: {e}", tool.label()));
                     }
                 }
-
-                let _ = std::fs::remove_file(&done_path);
-                let _ = std::fs::remove_file(&pid_path);
+                persist_dir_to_user_path(&bin_dir);
 
                 if let Ok(mut s) = snap_arc.lock() {
                     s.active = false;
-                    s.status_line.clear();
+                    if errors.is_empty() {
+                        s.progress = 1.0;
+                        s.last_error = None;
+                        s.status_line = "Installed successfully.".to_string();
+                    } else {
+                        let joined = errors.join(" · ");
+                        s.last_error = Some(joined.clone());
+                        s.status_line = joined;
+                    }
                 }
                 gen_arc.fetch_add(1, Ordering::SeqCst);
                 running_arc.store(false, Ordering::SeqCst);
@@ -1009,6 +1354,10 @@ fn build_command(job: &DownloadJobRequest, cfg: &DownloaderConfig) -> (String, C
             if job.format == DownloadFormat::Mp3 {
                 c.args(["--bitrate", "320k"]);
             }
+            let ff_bin = resolve_tool_bin(&cfg.ffmpeg_path, "ffmpeg");
+            if Path::new(&ff_bin).is_file() {
+                c.args(["--ffmpeg", &ff_bin]);
+            }
             c.current_dir(&job.output_dir);
             ("spotDL".to_string(), c)
         }
@@ -1016,6 +1365,10 @@ fn build_command(job: &DownloadJobRequest, cfg: &DownloaderConfig) -> (String, C
             let bin = resolve_tool_bin(&cfg.ytdlp_path, "yt-dlp");
             let mut c = Command::new(bin);
             c.args(build_ytdlp_args(job));
+            let ff_bin = resolve_tool_bin(&cfg.ffmpeg_path, "ffmpeg");
+            if let Some(ff_parent) = Path::new(&ff_bin).is_file().then(|| Path::new(&ff_bin).parent()).flatten() {
+                c.args(["--ffmpeg-location", &ff_parent.to_string_lossy()]);
+            }
             ("yt-dlp".to_string(), c)
         }
     };
@@ -1227,57 +1580,64 @@ mod tests {
     }
 
     #[test]
-    fn installer_script_generator_contains_winget_scoop_pip_and_portable_fallbacks() {
-        let bin = Path::new(r"C:\Users\Test\AppData\Roaming\OpenSound\bin");
-        let ps1 = generate_installer_script(bin);
-        assert!(ps1.contains("Gyan.FFmpeg"));
-        assert!(ps1.contains("yt-dlp.yt-dlp"));
-        assert!(ps1.contains("winget install"));
-        assert!(ps1.contains("scoop install ffmpeg"));
-        assert!(ps1.contains("scoop install yt-dlp"));
-        assert!(ps1.contains("pip install -U spotdl"));
-        assert!(ps1.contains("yt-dlp/releases/latest/download/yt-dlp.exe"));
-        assert!(ps1.contains(r"OpenSound\bin"));
-        assert!(ps1.contains("Done — you can close this window."));
-        assert!(ps1.contains("Read-Host"));
-        assert!(ps1.contains("$DoneFile"));
+    fn parse_spotdl_release_prefers_win64_then_win32_exe() {
+        let json = r#"{
+            "assets": [
+                { "name": "spotdl-linux", "browser_download_url": "https://github.com/a/spotdl-linux" },
+                { "name": "spotdl-4.6.0-win32.exe", "browser_download_url": "https://github.com/a/spotdl-4.6.0-win32.exe" },
+                { "name": "spotdl-4.6.0-win64.exe", "browser_download_url": "https://github.com/a/spotdl-4.6.0-win64.exe" }
+            ]
+        }"#;
+        assert_eq!(
+            parse_spotdl_windows_exe_url(json).as_deref(),
+            Some("https://github.com/a/spotdl-4.6.0-win64.exe")
+        );
+        let win32_only = r#"{
+            "assets": [
+                { "name": "spotdl-4.6.0-win32.exe", "browser_download_url": "https://github.com/a/spotdl-4.6.0-win32.exe" }
+            ]
+        }"#;
+        assert_eq!(
+            parse_spotdl_windows_exe_url(win32_only).as_deref(),
+            Some("https://github.com/a/spotdl-4.6.0-win32.exe")
+        );
+        assert!(parse_spotdl_windows_exe_url(r#"{"assets":[]}"#).is_none());
     }
 
     #[test]
-    fn terminal_installer_spec_prefers_wt_and_never_uses_create_no_window() {
-        let script = Path::new(r"C:\Users\Test\AppData\Roaming\OpenSound\install_tools.ps1");
-        let done = Path::new(r"C:\Users\Test\AppData\Roaming\OpenSound\install_tools.done");
-        let pid = Path::new(r"C:\Users\Test\AppData\Roaming\OpenSound\install_tools.pid");
-
-        let wt_pwsh = build_terminal_installer_spec(
-            script,
-            InstallToolTarget::AllMissing,
-            done,
-            pid,
-            true,
-            true,
+    fn merge_path_dirs_dedups_case_insensitively_and_preserves_order() {
+        let merged = merge_path_dirs_dedup(vec![
+            PathBuf::from(r"C:\App\bin\"),
+            PathBuf::from(r"C:\Windows\System32"),
+            PathBuf::from(r"c:\app\bin"),
+            PathBuf::from(""),
+            PathBuf::from(r"C:\Scoop\shims"),
+        ]);
+        assert_eq!(
+            merged,
+            vec![
+                PathBuf::from(r"C:\App\bin"),
+                PathBuf::from(r"C:\Windows\System32"),
+                PathBuf::from(r"C:\Scoop\shims"),
+            ]
         );
-        assert_eq!(wt_pwsh.program, "wt.exe");
-        assert!(wt_pwsh.uses_wt);
-        assert!(wt_pwsh.args.contains(&"pwsh.exe".to_string()));
-        assert!(wt_pwsh.args.contains(&"-NoExit".to_string()));
-        assert_ne!(wt_pwsh.creation_flags, CREATE_NO_WINDOW);
+    }
 
-        let fb_ps = build_terminal_installer_spec(
-            script,
-            InstallToolTarget::Ffmpeg,
-            done,
-            pid,
-            false,
-            false,
+    #[test]
+    fn targets_to_install_selects_only_missing_for_all() {
+        let st = ToolStatus {
+            ytdlp_ok: true,
+            spotdl_ok: false,
+            ffmpeg_ok: false,
+        };
+        assert_eq!(
+            targets_to_install(InstallToolTarget::AllMissing, &st),
+            vec![InstallToolTarget::Ffmpeg, InstallToolTarget::SpotDl]
         );
-        assert_eq!(fb_ps.program, "powershell.exe");
-        assert!(!fb_ps.uses_wt);
-        assert!(fb_ps.args.contains(&"-NoExit".to_string()));
-        assert!(fb_ps.args.contains(&"FFmpeg".to_string()));
-        assert_eq!(fb_ps.creation_flags, CREATE_NEW_CONSOLE);
-        assert_ne!(fb_ps.creation_flags, CREATE_NO_WINDOW);
-
+        assert_eq!(
+            targets_to_install(InstallToolTarget::YtDlp, &st),
+            vec![InstallToolTarget::YtDlp]
+        );
         assert!(DownloadUiSnapshot::default().status_line.is_empty());
     }
 

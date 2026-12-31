@@ -2559,6 +2559,7 @@ impl eframe::App for OpenSoundApp {
                             &mut self.studio_state,
                             &cur_dir_c,
                             &sel_paths,
+                            &mut self.cfg.downloader.saved_folders,
                             &self.downloader,
                             &self.converter,
                             &tools,
@@ -2567,6 +2568,7 @@ impl eframe::App for OpenSoundApp {
                             &t,
                             self.cfg.liquid_glass,
                             self.cfg.glass_opacity,
+                            self.sidebar_drew_tl,
                         );
                     }
 
@@ -2695,9 +2697,12 @@ impl eframe::App for OpenSoundApp {
                     .update_ffmpeg_path(self.cfg.downloader.ffmpeg_path.clone());
                 self.converter.enqueue(jobs, ctx);
             }
-            StudioPaneAction::RecheckTools => self.spawn_async_tool_probe(ctx),
+            StudioPaneAction::SavedFoldersChanged => {
+                self.cfg.save();
+            }
             StudioPaneAction::InstallTool(target) => {
-                self.tool_installer.start_install(target, ctx);
+                let st = self.current_tool_status();
+                self.tool_installer.start_install(target, st, ctx);
             }
         }
 
@@ -2784,7 +2789,8 @@ impl eframe::App for OpenSoundApp {
                 }
                 ModalAction::RecheckTools => self.spawn_async_tool_probe(ctx),
                 ModalAction::InstallTool(target) => {
-                    self.tool_installer.start_install(target, ctx);
+                    let st = self.current_tool_status();
+                    self.tool_installer.start_install(target, st, ctx);
                 }
                 ModalAction::ConfigChanged {
                     theme_dirty,
@@ -3504,14 +3510,22 @@ impl OpenSoundApp {
         to_phys: &impl Fn(Rect) -> [i32; 4],
     ) {
         let ctx = ui.ctx().clone();
+        // Exact 0px alignment with sidebar floating glass header (`y=16..44`, center `30.0`).
         let (bar_r, _) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), egui::Sense::hover());
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 46.0), egui::Sense::hover());
         drag_zones
             .drag_rects
-            .push(to_phys(bar_r.shrink2(Vec2::new(0.0, 3.0))));
+            .push(to_phys(bar_r.shrink2(Vec2::new(0.0, 4.0))));
+        let controls_r = Rect::from_min_max(
+            Pos2::new(bar_r.left() + 10.0, bar_r.top() + 16.0),
+            Pos2::new(
+                (bar_r.right() - 10.0).max(bar_r.left() + 100.0),
+                bar_r.top() + 44.0,
+            ),
+        );
         let mut child = ui.new_child(
             egui::UiBuilder::new()
-                .max_rect(bar_r.shrink2(Vec2::new(10.0, 3.0)))
+                .max_rect(controls_r)
                 .layout(Layout::left_to_right(Align::Center)),
         );
         let tl = theme::draw_macos_traffic_lights(
@@ -3555,18 +3569,19 @@ impl OpenSoundApp {
     ) {
         let ctx = ui.ctx().clone();
         let pad_x = 10.0;
-        let bar_h = 34.0;
+        // Exact 0px vertical alignment with sidebar traffic lights & `[◫]` (`y=16..44`, center `30.0`).
+        let bar_h = 46.0;
         let (outer_r, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), bar_h), egui::Sense::hover());
         drag_zones
             .drag_rects
-            .push(to_phys(outer_r.shrink2(Vec2::new(0.0, 3.0))));
+            .push(to_phys(outer_r.shrink2(Vec2::new(0.0, 4.0))));
 
         let row_r = Rect::from_min_max(
-            Pos2::new(outer_r.left() + pad_x, outer_r.top() + 5.0),
+            Pos2::new(outer_r.left() + pad_x, outer_r.top() + 18.0),
             Pos2::new(
                 (outer_r.right() - pad_x).max(outer_r.left() + pad_x + 120.0),
-                outer_r.bottom() - 5.0,
+                outer_r.top() + 42.0,
             ),
         );
 
@@ -3580,8 +3595,8 @@ impl OpenSoundApp {
         // When sidebar is collapsed, traffic lights + sidebar toggle live at top-left of this bar!
         if !self.sidebar_drew_tl {
             let controls_r = Rect::from_min_max(
-                Pos2::new(x, outer_r.top() + 3.0),
-                Pos2::new((x + 92.0).min(row_r.right()), outer_r.bottom() - 3.0),
+                Pos2::new(x, outer_r.top() + 16.0),
+                Pos2::new((x + 92.0).min(row_r.right()), outer_r.top() + 44.0),
             );
             let mut child = ui.new_child(
                 egui::UiBuilder::new()
@@ -7428,11 +7443,11 @@ pub fn compute_effective_visualizer_position(
         VisualizerPosition::Top | VisualizerPosition::Bottom => {
             let stack_h = visualizers::stack_total_height(stack_len.max(1));
             let transport_h = if (pane_w - 20.0) >= 820.0 { 30.0 } else { 64.0 };
-            40.0 + 36.0 + stack_h + transport_h + 16.0
+            46.0 + 36.0 + stack_h + transport_h + 16.0
         }
         VisualizerPosition::Showcase => {
             let card_h = if pane_w < 840.0 { 216.0 } else { 196.0 };
-            40.0 + card_h + 10.0
+            46.0 + card_h + 10.0
         }
         VisualizerPosition::Hidden => unreachable!(),
     };

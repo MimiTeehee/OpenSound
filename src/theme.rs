@@ -178,7 +178,7 @@ impl TahoeTheme {
         visuals.widgets.inactive.bg_fill = self.surface;
         visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
         visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, self.text);
-        visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, self.border.gamma_multiply(0.55));
         visuals.widgets.inactive.corner_radius = rad;
 
         visuals.widgets.hovered.bg_fill = self.foreground;
@@ -199,7 +199,9 @@ impl TahoeTheme {
         visuals.widgets.active.corner_radius = rad;
 
         visuals.selection.bg_fill = self.accent.gamma_multiply(0.32);
-        visuals.selection.stroke = Stroke::new(1.0, self.accent);
+        visuals.selection.stroke = Stroke::new(1.5, self.accent);
+        visuals.text_cursor.stroke = Stroke::new(1.8, self.accent);
+        visuals.text_cursor.blink = true;
         visuals.warn_fg_color = self.warning;
         visuals.error_fg_color = self.warning;
 
@@ -295,17 +297,21 @@ pub fn install_tahoe_fonts(ctx: &egui::Context) {
         ("win_segoeui", "segoeui.ttf"),
         ("win_tahoma", "tahoma.ttf"),
         ("win_arial", "arial.ttf"),
+        ("win_hiragino", "hiragino-sans-gb.otf"),
         ("win_yugoth", "YuGothM.ttc"),
         ("win_meiryo", "meiryo.ttc"),
         ("win_malgun", "malgun.ttf"),
         ("win_seguisym", "seguisym.ttf"),
     ];
     for &(key, fname) in fallbacks {
-        if let Ok(bytes) = std::fs::read(win_fonts.join(fname)) {
-            fonts
-                .font_data
-                .insert(key.to_owned(), std::sync::Arc::new(FontData::from_owned(bytes)));
-            chain.push(key.to_owned());
+        for dir in &dirs_to_check {
+            if let Ok(bytes) = std::fs::read(dir.join(fname)) {
+                fonts
+                    .font_data
+                    .insert(key.to_owned(), std::sync::Arc::new(FontData::from_owned(bytes)));
+                chain.push(key.to_owned());
+                break;
+            }
         }
     }
 

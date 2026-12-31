@@ -118,6 +118,8 @@ pub struct DownloaderConfig {
     pub embed_metadata: bool,
     pub embed_thumbnail: bool,
     pub default_output_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub saved_folders: Vec<PathBuf>,
     pub ytdlp_path: String,
     pub spotdl_path: String,
     pub ffmpeg_path: String,
@@ -131,10 +133,40 @@ impl Default for DownloaderConfig {
             embed_metadata: true,
             embed_thumbnail: true,
             default_output_dir: None,
+            saved_folders: Vec::new(),
             ytdlp_path: "yt-dlp".to_string(),
             spotdl_path: "spotdl".to_string(),
             ffmpeg_path: "ffmpeg".to_string(),
         }
+    }
+}
+
+/// Helper to toggle a folder path in a saved-folders list (case-insensitive).
+/// Returns `true` if added, `false` if removed.
+pub fn toggle_saved_folder_in_vec(saved_folders: &mut Vec<PathBuf>, dir: &Path) -> bool {
+    let key = dir.to_string_lossy();
+    let norm = key.trim_end_matches(['\\', '/']);
+    if norm.is_empty() {
+        return false;
+    }
+    if let Some(pos) = saved_folders.iter().position(|p| {
+        p.to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .eq_ignore_ascii_case(norm)
+    }) {
+        saved_folders.remove(pos);
+        false
+    } else {
+        saved_folders.push(dir.to_path_buf());
+        true
+    }
+}
+
+#[cfg(test)]
+impl DownloaderConfig {
+    /// Toggles `dir` in `saved_folders` (case-insensitive). Returns `true` if added, `false` if removed.
+    pub fn toggle_saved_folder(&mut self, dir: &Path) -> bool {
+        toggle_saved_folder_in_vec(&mut self.saved_folders, dir)
     }
 }
 
@@ -533,6 +565,15 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_folders_toggle_is_case_insensitive() {
+        let mut dc = DownloaderConfig::default();
+        assert!(dc.toggle_saved_folder(Path::new(r"C:\Music\Beats")));
+        assert_eq!(dc.saved_folders.len(), 1);
+        assert!(!dc.toggle_saved_folder(Path::new(r"c:\music\beats\")));
+        assert!(dc.saved_folders.is_empty());
+    }
 
     #[test]
     fn default_config_matches_tahoe_defaults() {
