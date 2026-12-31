@@ -13,6 +13,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// Built-in verified public Discord Application ID ("Music") so Discord Rich Presence works
+/// zero-config out of the box — just like MusicBee / Music Presence — with zero Developer Portal setup.
+pub const DEFAULT_DISCORD_CLIENT_ID: &str = "1129859263741837373";
+
 pub const OP_HANDSHAKE: u32 = 0;
 pub const OP_FRAME: u32 = 1;
 pub const OP_CLOSE: u32 = 2;
@@ -62,7 +66,6 @@ pub fn has_proper_tags(title: &str, artist: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RpcConnectionStatus {
     Disabled,
-    MissingClientId,
     WaitingForDiscord,
     Connected { username: Option<String> },
     Error(String),
@@ -72,9 +75,6 @@ impl RpcConnectionStatus {
     pub fn label(&self) -> String {
         match self {
             Self::Disabled => "Disabled".to_string(),
-            Self::MissingClientId => {
-                "Enter a Discord Application ID to connect".to_string()
-            }
             Self::WaitingForDiscord => "Waiting for Discord…".to_string(),
             Self::Connected { username: Some(u) } if !u.is_empty() => {
                 format!("Connected ({u})")
@@ -82,6 +82,17 @@ impl RpcConnectionStatus {
             Self::Connected { .. } => "Connected to Discord".to_string(),
             Self::Error(msg) => format!("Discord error: {msg}"),
         }
+    }
+}
+
+/// Resolves the active Discord Application ID: uses the built-in zero-config `"Music"` ID
+/// whenever `custom_id` is blank, or the custom override if configured in `config.json`.
+pub fn resolve_effective_client_id(custom_id: &str) -> &str {
+    let trimmed = custom_id.trim();
+    if trimmed.is_empty() {
+        DEFAULT_DISCORD_CLIENT_ID
+    } else {
+        trimmed
     }
 }
 
@@ -525,8 +536,6 @@ impl DiscordRpcController {
     pub fn new(initial_cfg: RpcConfig) -> Self {
         let initial_status = if !initial_cfg.enabled {
             RpcConnectionStatus::Disabled
-        } else if initial_cfg.client_id.trim().is_empty() {
-            RpcConnectionStatus::MissingClientId
         } else {
             RpcConnectionStatus::WaitingForDiscord
         };
@@ -772,8 +781,7 @@ fn rpc_worker_loop(shared: Arc<(Mutex<SharedState>, Condvar)>) {
             return;
         }
 
-        // 2. Disabled or missing/invalid Application ID
-        let trimmed_id = cfg.client_id.trim();
+        // 2. Disabled or invalid custom Application ID (empty automatically uses built-in Music ID!)
         if !cfg.enabled {
             if let Some(ref p) = pipe {
                 nonce = nonce.wrapping_add(1);
@@ -786,14 +794,7 @@ fn rpc_worker_loop(shared: Arc<(Mutex<SharedState>, Condvar)>) {
             set_status(&shared, RpcConnectionStatus::Disabled);
             continue;
         }
-        if trimmed_id.is_empty() {
-            pipe = None;
-            connected_client_id.clear();
-            last_sent_payload = None;
-            last_sent_gen = generation;
-            set_status(&shared, RpcConnectionStatus::MissingClientId);
-            continue;
-        }
+        let trimmed_id = resolve_effective_client_id(&cfg.client_id);
         if !is_valid_discord_client_id(trimmed_id) {
             pipe = None;
             connected_client_id.clear();
@@ -958,6 +959,13 @@ mod tests {
 
     #[test]
     fn client_id_validation_accepts_snowflakes_and_rejects_junk() {
+        assert!(is_valid_discord_client_id(DEFAULT_DISCORD_CLIENT_ID));
+        assert_eq!(resolve_effective_client_id(""), DEFAULT_DISCORD_CLIENT_ID);
+        assert_eq!(resolve_effective_client_id("   "), DEFAULT_DISCORD_CLIENT_ID);
+        assert_eq!(
+            resolve_effective_client_id(" 123456789012345678 "),
+            "123456789012345678"
+        );
         assert!(is_valid_discord_client_id("123456789012345678"));
         assert!(is_valid_discord_client_id(" 1390123456789012345 "));
         assert!(!is_valid_discord_client_id(""));

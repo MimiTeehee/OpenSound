@@ -563,8 +563,9 @@ pub fn render_visualizer_and_meter(
         t.border.gamma_multiply(0.72)
     };
 
-    // Reserve dedicated edge-to-edge solid bottom playbar strip flush against both bottom corners
-    let lanes_bottom = (stack_r.bottom() - PLAYBAR_H).max(stack_r.top() + 24.0);
+    // Reserve dedicated edge-to-edge solid bottom playbar strip flush against both bottom corners,
+    // pixel-snapped on Y so the filled and unplayed halves share exact integer top/bottom bounds!
+    let lanes_bottom = (stack_r.bottom() - PLAYBAR_H).round().max(stack_r.top() + 24.0);
     let lane_h = (lanes_bottom - stack_r.top()) / slot_count as f32;
     let bar_r = Rect::from_min_max(Pos2::new(stack_r.left(), lanes_bottom), stack_r.max);
 
@@ -1336,8 +1337,9 @@ fn amp_to_db_norm(v: f32) -> f32 {
 }
 
 /// Paints the dedicated edge-to-edge solid bottom playbar flush against both bottom corners
-/// of the visualizer card (`stack_r`). The outer bottom-left and bottom-right corners hug the
-/// exact continuous squircle curvature, while the leading progress edge is crisp & square (90°).
+/// of the visualizer card (`stack_r`). Uses pixel-snapped, mutually exclusive clip rects for
+/// the filled and unplayed halves so there is zero 1px vertical step or alpha overlap, while
+/// outer bottom corners hug the exact continuous squircle curvature and the progress edge is 90° square.
 #[allow(clippy::too_many_arguments)]
 fn paint_solid_bottom_playbar(
     p: &egui::Painter,
@@ -1353,44 +1355,25 @@ fn paint_solid_bottom_playbar(
     let inner_card_r = stack_r.shrink(0.5);
     let inner_corner_r = (corner_r - 0.5).max(0.0);
     let base_clip = p.clip_rect();
+    let bar_top = bar_r.top().round();
+    let snapped_bar = Rect::from_min_max(Pos2::new(bar_r.left(), bar_top), bar_r.max);
 
-    // 1. Unplayed solid trough spanning full width edge-to-edge, clipped to the card's squircle bottom
-    let track_col = if dark {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 20)
-    } else {
-        Color32::from_rgba_unmultiplied(0, 0, 0, 20)
-    };
-    let track_clip = bar_r.intersect(base_clip);
-    if track_clip.is_positive() {
-        let track_p = p.with_clip_rect(track_clip);
-        theme::paint_squircle_filled(&track_p, inner_card_r, inner_corner_r, track_col);
-    }
-
-    // 2. Subtle hover-seek ghost fill inside the bar when hovering
-    if let Some(hf) = hover_frac {
-        let hx = (stack_r.left() + stack_r.width() * hf.clamp(0.0, 1.0))
-            .clamp(stack_r.left(), stack_r.right());
-        let hover_clip = Rect::from_min_max(bar_r.min, Pos2::new(hx, bar_r.bottom()))
-            .intersect(base_clip);
-        if hover_clip.is_positive() {
-            let hover_col = Color32::from_rgba_unmultiplied(
-                played_col.r(),
-                played_col.g(),
-                played_col.b(),
-                if dark { 52 } else { 44 },
-            );
-            let hover_p = p.with_clip_rect(hover_clip);
-            theme::paint_squircle_filled(&hover_p, inner_card_r, inner_corner_r, hover_col);
-        }
-    }
-
-    // 3. Solid opaque progress fill from left edge to `fill_x` with razor-sharp 90° square right edge
     let clamped_frac = play_frac.clamp(0.0, 1.0);
-    if clamped_frac > 0.0005 {
-        let fill_x = (stack_r.left() + stack_r.width() * clamped_frac)
-            .clamp(stack_r.left(), stack_r.right());
-        let fill_clip = Rect::from_min_max(bar_r.min, Pos2::new(fill_x, bar_r.bottom()))
-            .intersect(base_clip);
+    let fill_x = if clamped_frac > 0.0005 {
+        (snapped_bar.left() + snapped_bar.width() * clamped_frac)
+            .round()
+            .clamp(snapped_bar.left(), snapped_bar.right())
+    } else {
+        snapped_bar.left()
+    };
+
+    // 1. Solid opaque progress fill `[left .. fill_x]` with razor-sharp 90° square leading edge
+    if fill_x > snapped_bar.left() {
+        let fill_clip = Rect::from_min_max(
+            snapped_bar.min,
+            Pos2::new(fill_x, snapped_bar.bottom()),
+        )
+        .intersect(base_clip);
         if fill_clip.is_positive() {
             let solid_fill = Color32::from_rgb(played_col.r(), played_col.g(), played_col.b());
             let fill_p = p.with_clip_rect(fill_clip);
@@ -1398,11 +1381,55 @@ fn paint_solid_bottom_playbar(
         }
     }
 
-    // 4. Crisp 1px top separator hairline between the visualizer lanes and solid playbar
+    // 2. Unplayed trough `[fill_x .. right]` — mutually exclusive with fill so top/bottom heights
+    // match to 0.0px with zero double-blending!
+    if fill_x < snapped_bar.right() {
+        let track_col = if dark {
+            Color32::from_rgb(0x38, 0x38, 0x3D)
+        } else {
+            Color32::from_rgb(0xD4, 0xD4, 0xDA)
+        };
+        let track_clip = Rect::from_min_max(
+            Pos2::new(fill_x, snapped_bar.top()),
+            snapped_bar.max,
+        )
+        .intersect(base_clip);
+        if track_clip.is_positive() {
+            let track_p = p.with_clip_rect(track_clip);
+            theme::paint_squircle_filled(&track_p, inner_card_r, inner_corner_r, track_col);
+        }
+    }
+
+    // 3. Subtle hover-seek ghost tint strictly over the unplayed range `[fill_x .. hx]`
+    if let Some(hf) = hover_frac {
+        let hx = (snapped_bar.left() + snapped_bar.width() * hf.clamp(0.0, 1.0))
+            .round()
+            .clamp(snapped_bar.left(), snapped_bar.right());
+        if hx > fill_x {
+            let hover_clip = Rect::from_min_max(
+                Pos2::new(fill_x, snapped_bar.top()),
+                Pos2::new(hx, snapped_bar.bottom()),
+            )
+            .intersect(base_clip);
+            if hover_clip.is_positive() {
+                let hover_col = Color32::from_rgba_unmultiplied(
+                    played_col.r(),
+                    played_col.g(),
+                    played_col.b(),
+                    if dark { 64 } else { 52 },
+                );
+                let hover_p = p.with_clip_rect(hover_clip);
+                theme::paint_squircle_filled(&hover_p, inner_card_r, inner_corner_r, hover_col);
+            }
+        }
+    }
+
+    // 4. Crisp 1px separator hairline strictly ABOVE `bar_top` (`bar_top - 0.5`) so it NEVER
+    // bleeds onto the top pixel row of either the solid fill or unplayed track!
     p.line_segment(
         [
-            Pos2::new(stack_r.left() + 0.5, bar_r.top()),
-            Pos2::new(stack_r.right() - 0.5, bar_r.top()),
+            Pos2::new(stack_r.left() + 0.5, bar_top - 0.5),
+            Pos2::new(stack_r.right() - 0.5, bar_top - 0.5),
         ],
         Stroke::new(1.0, divider_col),
     );

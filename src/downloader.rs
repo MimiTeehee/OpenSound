@@ -157,8 +157,19 @@ pub fn resolve_tool_bin(configured: &str, default_name: &str) -> String {
     }
 }
 
-/// Returns an augmented `PATH` value with `%APPDATA%\OpenSound\bin` prepended so child tools
-/// (e.g. `yt-dlp` invoking `ffmpeg` or `ffprobe`) automatically find OpenSound-installed binaries.
+/// Returns the proper version probe flag for each CLI tool (`ffmpeg` requires single-dash `-version`!).
+pub fn tool_version_flag(tool_name: &str) -> &'static str {
+    let lc = tool_name.to_ascii_lowercase();
+    if lc.contains("ffmpeg") || lc.contains("ffprobe") {
+        "-version"
+    } else {
+        "--version"
+    }
+}
+
+/// Returns an augmented `PATH` value with `%APPDATA%\OpenSound\bin`, Scoop shims, and WinGet
+/// Links included so child tools (`ffmpeg`, `yt-dlp`, `spotdl`) are found reliably even when
+/// OpenSound was launched by a daemon with an older inherited `PATH`.
 pub fn path_env_with_bin_dir() -> std::ffi::OsString {
     let bin_dir = opensound_bin_dir();
     let mut dirs_vec = vec![bin_dir.clone()];
@@ -169,15 +180,27 @@ pub fn path_env_with_bin_dir() -> std::ffi::OsString {
     if let Some(cur) = std::env::var_os("PATH") {
         dirs_vec.extend(std::env::split_paths(&cur));
     }
+    if let Some(home) = dirs::home_dir() {
+        let scoop = home.join("scoop").join("shims");
+        if scoop.is_dir() && !dirs_vec.contains(&scoop) {
+            dirs_vec.push(scoop);
+        }
+    }
+    if let Some(local) = dirs::data_local_dir() {
+        let winget = local.join("Microsoft").join("WinGet").join("Links");
+        if winget.is_dir() && !dirs_vec.contains(&winget) {
+            dirs_vec.push(winget);
+        }
+    }
     std::env::join_paths(dirs_vec).unwrap_or_else(|_| bin_dir.into_os_string())
 }
 
-fn check_cmd(cmd: &str) -> bool {
+fn check_cmd(cmd: &str, version_flag: &str) -> bool {
     #[cfg(windows)]
     use std::os::windows::process::CommandExt;
 
     let mut c = Command::new(cmd);
-    c.arg("--version")
+    c.arg(version_flag)
         .env("PATH", path_env_with_bin_dir())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -192,9 +215,9 @@ pub fn probe_tools(cfg: &DownloaderConfig) -> ToolStatus {
     let spotdl = resolve_tool_bin(&cfg.spotdl_path, "spotdl");
     let ffmpeg = resolve_tool_bin(&cfg.ffmpeg_path, "ffmpeg");
     ToolStatus {
-        ytdlp_ok: check_cmd(&ytdlp),
-        spotdl_ok: check_cmd(&spotdl),
-        ffmpeg_ok: check_cmd(&ffmpeg),
+        ytdlp_ok: check_cmd(&ytdlp, tool_version_flag("yt-dlp")),
+        spotdl_ok: check_cmd(&spotdl, tool_version_flag("spotdl")),
+        ffmpeg_ok: check_cmd(&ffmpeg, tool_version_flag("ffmpeg")),
     }
 }
 
@@ -1256,5 +1279,14 @@ mod tests {
         assert_ne!(fb_ps.creation_flags, CREATE_NO_WINDOW);
 
         assert!(DownloadUiSnapshot::default().status_line.is_empty());
+    }
+
+    #[test]
+    fn tool_version_flag_uses_single_dash_for_ffmpeg() {
+        assert_eq!(tool_version_flag("ffmpeg"), "-version");
+        assert_eq!(tool_version_flag("C:\\scoop\\shims\\ffmpeg.exe"), "-version");
+        assert_eq!(tool_version_flag("ffprobe"), "-version");
+        assert_eq!(tool_version_flag("yt-dlp"), "--version");
+        assert_eq!(tool_version_flag("spotdl"), "--version");
     }
 }

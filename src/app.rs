@@ -552,6 +552,30 @@ impl OpenSoundApp {
         }
     }
 
+    fn active_track_tags(&mut self, path: &Path) -> TrackTags {
+        if let Some(tr) = self.tracks.iter().find(|tr| {
+            tr.probed
+                && tr
+                    .path
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&path.to_string_lossy())
+        }) {
+            return tr.tags.clone();
+        }
+        let cache_hit = self.active_rpc_tags_cache.as_ref().is_some_and(|(cp, _)| {
+            cp.to_string_lossy()
+                .eq_ignore_ascii_case(&path.to_string_lossy())
+        });
+        if !cache_hit {
+            let probed = tags::probe_file(path).tags;
+            self.active_rpc_tags_cache = Some((path.to_path_buf(), probed));
+        }
+        self.active_rpc_tags_cache
+            .as_ref()
+            .map(|(_, tg)| tg.clone())
+            .unwrap_or_default()
+    }
+
     fn refresh_active_cover(&mut self, path: Option<&Path>, ctx: &egui::Context) {
         let same = match (self.active_cover_path.as_deref(), path) {
             (Some(a), Some(b)) => a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()),
@@ -1919,35 +1943,7 @@ impl eframe::App for OpenSoundApp {
         self.smtc
             .update_playback_status(snap.playing, snap.path.is_some());
         if let Some(ref p) = snap.path {
-            // Always resolve true embedded metadata tags (from probed track entry or cached
-            // single-file probe) so Discord RPC reliably knows whether a song has proper tags
-            // and never broadcasts untagged beats / random audio files.
-            let embedded_tags = if let Some(tr) = self.tracks.iter().find(|tr| {
-                tr.probed
-                    && tr
-                        .path
-                        .to_string_lossy()
-                        .eq_ignore_ascii_case(&p.to_string_lossy())
-            }) {
-                tr.tags.clone()
-            } else {
-                let cache_hit = self
-                    .active_rpc_tags_cache
-                    .as_ref()
-                    .is_some_and(|(cp, _)| {
-                        cp.to_string_lossy()
-                            .eq_ignore_ascii_case(&p.to_string_lossy())
-                    });
-                if !cache_hit {
-                    let probed = tags::probe_file(p).tags;
-                    self.active_rpc_tags_cache = Some((p.clone(), probed));
-                }
-                self.active_rpc_tags_cache
-                    .as_ref()
-                    .map(|(_, tg)| tg.clone())
-                    .unwrap_or_default()
-            };
-
+            let embedded_tags = self.active_track_tags(p);
             let has_proper =
                 crate::discord_rpc::has_proper_tags(&embedded_tags.title, &embedded_tags.artist);
             let display_title = if !embedded_tags.title.trim().is_empty() {
@@ -2559,24 +2555,23 @@ impl eframe::App for OpenSoundApp {
                                 self.render_file_list(ui, &t, canvas_bg, &snap, 0.0);
                             }
                             VisualizerPosition::Bottom => {
-                                // File List fills top; bottom dock is anchored flush to
-                                // `main_pane.bottom() - 8.0` so transport pills align 0px flush
-                                // with the floating left sidebar card!
+                                // File List fills top; reserve `dock_h + 6.0` so CentralPanel's
+                                // default item_spacing.y NEVER pushes `dock_r` below `bottom - 8.0`!
                                 let stack_h = visualizers::stack_total_height(
                                     self.cfg.visualizer_stack.len(),
                                 );
                                 let single_row = (ui.available_width() - 20.0) >= 820.0;
                                 let transport_h = if single_row { 30.0 } else { 64.0 };
                                 let dock_h = 36.0 + 2.0 + stack_h + 7.0 + transport_h + 8.0;
-                                self.render_file_list(ui, &t, canvas_bg, &snap, dock_h);
+                                self.render_file_list(ui, &t, canvas_bg, &snap, dock_h + 6.0);
 
+                                let dock_top = (ui.max_rect().bottom() - dock_h)
+                                    .max(ui.max_rect().top() + 80.0);
                                 let dock_r = Rect::from_min_max(
-                                    Pos2::new(
-                                        ui.max_rect().left(),
-                                        (ui.max_rect().bottom() - dock_h).max(ui.cursor().top()),
-                                    ),
+                                    Pos2::new(ui.max_rect().left(), dock_top),
                                     ui.max_rect().max,
                                 );
+                                ui.painter().rect_filled(dock_r, CornerRadius::ZERO, canvas_bg);
                                 ui.painter().line_segment(
                                     [
                                         Pos2::new(dock_r.left() + 10.0, dock_r.top()),
@@ -3958,21 +3953,36 @@ impl OpenSoundApp {
         let left_x = hdr_r.left() + 12.0;
         let right_x = (hdr_r.right() - 12.0).max(left_x + 40.0);
 
-        let track_name = snap
-            .path
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str())
-            .unwrap_or("OpenSound — Ready");
-        let tech_str = snap.tech.resonic_summary();
-        let sub_str = if !tech_str.is_empty() {
-            tech_str
+        let (track_name, artist_album) = if let Some(ref p) = snap.path {
+            let tg = self.active_track_tags(p);
+            let title = if !tg.title.trim().is_empty() {
+                tg.title.trim().to_string()
+            } else {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("OpenSound")
+                    .to_string()
+            };
+            let aa = match (tg.artist.trim().is_empty(), tg.album.trim().is_empty()) {
+                (false, false) => format!("{} — {}", tg.artist.trim(), tg.album.trim()),
+                (false, true) => tg.artist.trim().to_string(),
+                _ => String::new(),
+            };
+            (title, aa)
         } else {
-            self.cur_dir
+            ("OpenSound — Ready".to_string(), String::new())
+        };
+        let tech_str = snap.tech.resonic_summary();
+        let sub_str = match (artist_album.is_empty(), tech_str.is_empty()) {
+            (false, false) => format!("{artist_album}  ·  {tech_str}"),
+            (false, true) => artist_album,
+            (true, false) => tech_str,
+            (true, true) => self
+                .cur_dir
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or_else(|| self.cur_dir.to_str().unwrap_or(""))
-                .to_string()
+                .to_string(),
         };
 
         let title_r = Rect::from_min_max(
@@ -3986,7 +3996,7 @@ impl OpenSoundApp {
         paint_clipped_text(
             ui.painter(),
             title_r,
-            track_name,
+            &track_name,
             FontId::proportional(13.0),
             t.text,
             Align::Min,
@@ -4851,16 +4861,7 @@ impl OpenSoundApp {
         let cur_tags = snap
             .path
             .as_deref()
-            .and_then(|cp| {
-                self.tracks
-                    .iter()
-                    .find(|tr| {
-                        tr.path
-                            .to_string_lossy()
-                            .eq_ignore_ascii_case(&cp.to_string_lossy())
-                    })
-                    .map(|tr| tr.tags.clone())
-            })
+            .map(|cp| self.active_track_tags(cp))
             .unwrap_or_default();
 
         let display_title = if !cur_tags.title.is_empty() {
@@ -5259,24 +5260,35 @@ impl OpenSoundApp {
         let title_w = (card_r.width() * 0.24).clamp(100.0, 220.0);
         let (meta_r, _) =
             child.allocate_exact_size(Vec2::new(title_w, 40.0), egui::Sense::hover());
-        let track_name = snap
-            .path
-            .as_ref()
-            .and_then(|p| p.file_stem())
-            .and_then(|s| s.to_str())
-            .unwrap_or("OpenSound — Ready");
-        let sub = {
-            let tech = snap.tech.resonic_summary();
-            if tech.is_empty() {
-                "Right-click to show visualizer".to_string()
+        let (track_name, sub) = if let Some(ref p) = snap.path {
+            let tg = self.active_track_tags(p);
+            let title = if !tg.title.trim().is_empty() {
+                tg.title.trim().to_string()
             } else {
-                tech
-            }
+                p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("OpenSound")
+                    .to_string()
+            };
+            let tech = snap.tech.resonic_summary();
+            let artist = tg.artist.trim();
+            let s = match (artist.is_empty(), tech.is_empty()) {
+                (false, false) => format!("{artist} · {tech}"),
+                (false, true) => artist.to_string(),
+                (true, false) => tech,
+                (true, true) => "Right-click to show visualizer".to_string(),
+            };
+            (title, s)
+        } else {
+            (
+                "OpenSound — Ready".to_string(),
+                "Right-click to show visualizer".to_string(),
+            )
         };
         paint_clipped_text(
             child.painter(),
             Rect::from_min_max(meta_r.min, Pos2::new(meta_r.right(), meta_r.center().y)),
-            track_name,
+            &track_name,
             FontId::proportional(12.5),
             t.text,
             Align::Min,
@@ -5637,7 +5649,8 @@ impl OpenSoundApp {
         }
 
         // Scrollable High-Density Virtualized Rows + 46px bottom spacer for floating glass footer pills!
-        let list_h = (ui.available_height() - bottom_reserve_px).max(80.0);
+        let min_list_h = if bottom_reserve_px > 0.0 { 28.0 } else { 80.0 };
+        let list_h = (ui.available_height() - bottom_reserve_px).max(min_list_h);
         let sb_id = Id::new("os_tracks_scroll");
         let mut play_target: Option<PathBuf> = None;
         let mut nav_folder: Option<PathBuf> = None;

@@ -26,8 +26,8 @@ use crate::tags::{self, TagPatch, TrackTags};
 use crate::theme::{self, TahoeTheme};
 use crate::tray;
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, Id, Layout, Margin, Order, Pos2, Rect, RichText, Stroke,
-    TextureHandle, TextureOptions, Ui, Vec2,
+    self, Align, Align2, Color32, CornerRadius, FontId, Id, Layout, Margin, Order, Pos2, Rect,
+    RichText, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -878,13 +878,16 @@ fn primary_button(
     resp
 }
 
+const SETTINGS_LABEL_W: f32 = 148.0;
+
 fn settings_label(ui: &mut Ui, width: f32, text: &str, t: &TahoeTheme) {
-    ui.allocate_ui_with_layout(
-        Vec2::new(width, 26.0),
-        Layout::left_to_right(Align::Center),
-        |ui| {
-            ui.label(RichText::new(text).size(12.5).color(t.text));
-        },
+    let (r, _) = ui.allocate_exact_size(Vec2::new(width, 26.0), egui::Sense::hover());
+    ui.painter().text(
+        Pos2::new(r.left(), r.center().y),
+        Align2::LEFT_CENTER,
+        text,
+        FontId::proportional(12.5),
+        t.text,
     );
 }
 
@@ -2233,7 +2236,7 @@ pub fn render_active_modal(
                                     ui.horizontal(|ui| {
                                         ui.set_height(26.0);
                                         ui.spacing_mut().item_spacing.x = 6.0;
-                                        settings_label(ui, 140.0, "Theme", t);
+                                        settings_label(ui, SETTINGS_LABEL_W, "Theme", t);
                                         for (m, lbl) in [
                                             (ThemeMode::Auto, "Auto"),
                                             (ThemeMode::Dark, "Dark"),
@@ -2262,7 +2265,7 @@ pub fn render_active_modal(
                                     ui.add_space(8.0);
                                     ui.horizontal(|ui| {
                                         ui.set_height(26.0);
-                                        settings_label(ui, 140.0, "Liquid Glass", t);
+                                        settings_label(ui, SETTINGS_LABEL_W, "Liquid Glass", t);
                                         if theme::draw_pill_toggle(ui, Id::new("set_lg"), &mut cfg.liquid_glass, t.accent, t.foreground).changed() {
                                             theme_dirty = true;
                                             cfg_dirty = true;
@@ -2271,19 +2274,23 @@ pub fn render_active_modal(
                                     ui.add_space(8.0);
                                     ui.horizontal(|ui| {
                                         ui.set_height(26.0);
-                                        settings_label(ui, 140.0, "Glass Opacity", t);
+                                        settings_label(ui, SETTINGS_LABEL_W, "Glass Opacity", t);
                                         if theme::draw_tahoe_slider(ui, &mut cfg.glass_opacity, 0.20..=1.00, 190.0, t.accent, t.foreground).changed() {
                                             theme_dirty = true;
                                             cfg_dirty = true;
                                         }
-                                        ui.label(format!("{:.0}%", cfg.glass_opacity * 100.0));
+                                        ui.label(
+                                            RichText::new(format!("{:.0}%", cfg.glass_opacity * 100.0))
+                                                .size(12.0)
+                                                .color(t.secondary),
+                                        );
                                     });
                                     ui.add_space(8.0);
 
                                     ui.horizontal(|ui| {
                                         ui.set_height(26.0);
                                         ui.spacing_mut().item_spacing.x = 5.0;
-                                        settings_label(ui, 140.0, "UI Scale", t);
+                                        settings_label(ui, SETTINGS_LABEL_W, "UI Scale", t);
                                         if theme::draw_glass_capsule_button(
                                             ui,
                                             Id::new("set_scale_minus"),
@@ -2352,7 +2359,7 @@ pub fn render_active_modal(
                                         }
                                     });
 
-                                    ui.add_space(14.0);
+                                    ui.add_space(12.0);
                                     ui.separator();
                                     ui.add_space(8.0);
                                     ui.label(RichText::new("Visualizer").strong().color(t.text));
@@ -2360,7 +2367,7 @@ pub fn render_active_modal(
                                     ui.horizontal(|ui| {
                                         ui.set_height(26.0);
                                         ui.spacing_mut().item_spacing.x = 6.0;
-                                        settings_label(ui, 140.0, "Position", t);
+                                        settings_label(ui, SETTINGS_LABEL_W, "Position", t);
                                         for &pos in VisualizerPosition::ALL {
                                             if theme::draw_glass_capsule_button(
                                                 ui,
@@ -2384,14 +2391,14 @@ pub fn render_active_modal(
                                     ui.add_space(8.0);
                                     ui.horizontal(|ui| {
                                         ui.set_height(26.0);
-                                        settings_label(ui, 140.0, "Style", t);
+                                        settings_label(ui, SETTINGS_LABEL_W, "Style", t);
                                         let mut cur_primary = cfg
                                             .visualizer_stack
                                             .first()
                                             .copied()
                                             .unwrap_or(cfg.visualizer_preset);
                                         egui::ComboBox::from_id_salt("set_vis_preset")
-                                            .width(210.0)
+                                            .width(190.0)
                                             .selected_text(cur_primary.label())
                                             .show_ui(ui, |ui| {
                                                 for &preset in VisualizerPreset::ALL {
@@ -2413,7 +2420,7 @@ pub fn render_active_modal(
                                     ui.horizontal(|ui| {
                                         ui.set_height(26.0);
                                         ui.spacing_mut().item_spacing.x = 6.0;
-                                        settings_label(ui, 140.0, "Color", t);
+                                        settings_label(ui, SETTINGS_LABEL_W, "Color", t);
                                         let accent_rgb = [t.accent.r(), t.accent.g(), t.accent.b()];
                                         for &swatch in VisualizerColorPreset::SWATCHES {
                                             let [r, g, b] = swatch.swatch_rgb(
@@ -2466,7 +2473,7 @@ pub fn render_active_modal(
                                     ui.add_space(8.0);
                                     ui.horizontal(|ui| {
                                         ui.set_height(26.0);
-                                        settings_label(ui, 140.0, "Split Stereo (L / R)", t);
+                                        settings_label(ui, SETTINGS_LABEL_W, "Split Stereo (L / R)", t);
                                         if theme::draw_pill_toggle(
                                             ui,
                                             Id::new("set_vis_stereo"),
@@ -2482,7 +2489,7 @@ pub fn render_active_modal(
                                     ui.add_space(8.0);
                                     ui.horizontal(|ui| {
                                         ui.set_height(26.0);
-                                        settings_label(ui, 140.0, "Loudness & Phase", t);
+                                        settings_label(ui, SETTINGS_LABEL_W, "Loudness & Phase", t);
                                         if theme::draw_pill_toggle(
                                             ui,
                                             Id::new("set_loudness_strip"),
@@ -2500,7 +2507,7 @@ pub fn render_active_modal(
                                 SettingsTab::Playback => {
                                     ui.horizontal(|ui| {
                                         ui.set_height(26.0);
-                                        settings_label(ui, 165.0, "1-Click Play", t);
+                                        settings_label(ui, SETTINGS_LABEL_W, "1-Click Play", t);
                                         if theme::draw_pill_toggle(ui, Id::new("set_1click"), &mut cfg.single_click_play, t.accent, t.foreground).changed() {
                                             cfg_dirty = true;
                                         }
@@ -2508,7 +2515,7 @@ pub fn render_active_modal(
                                     ui.add_space(8.0);
                                     ui.horizontal(|ui| {
                                         ui.set_height(26.0);
-                                        settings_label(ui, 165.0, "Auto-Advance", t);
+                                        settings_label(ui, SETTINGS_LABEL_W, "Auto-Advance", t);
                                         if theme::draw_pill_toggle(ui, Id::new("set_auto"), &mut cfg.auto_advance, t.accent, t.foreground).changed() {
                                             audio_dirty = true;
                                             cfg_dirty = true;
@@ -2517,7 +2524,7 @@ pub fn render_active_modal(
                                     ui.add_space(8.0);
                                     ui.horizontal(|ui| {
                                         ui.set_height(26.0);
-                                        settings_label(ui, 165.0, "Loop Track", t);
+                                        settings_label(ui, SETTINGS_LABEL_W, "Loop Track", t);
                                         if theme::draw_pill_toggle(ui, Id::new("set_loop"), &mut cfg.loop_track, t.accent, t.foreground).changed() {
                                             audio_dirty = true;
                                             cfg_dirty = true;
@@ -2526,7 +2533,7 @@ pub fn render_active_modal(
                                     ui.add_space(8.0);
                                     ui.horizontal(|ui| {
                                         ui.set_height(26.0);
-                                        settings_label(ui, 165.0, "Shuffle", t);
+                                        settings_label(ui, SETTINGS_LABEL_W, "Shuffle", t);
                                         if theme::draw_pill_toggle(ui, Id::new("set_shuffle"), &mut cfg.shuffle, t.accent, t.foreground).changed() {
                                             audio_dirty = true;
                                             cfg_dirty = true;
@@ -2535,7 +2542,7 @@ pub fn render_active_modal(
                                     ui.add_space(8.0);
                                     ui.horizontal(|ui| {
                                         ui.set_height(26.0);
-                                        settings_label(ui, 165.0, "Hide Video Files", t);
+                                        settings_label(ui, SETTINGS_LABEL_W, "Hide Video Files", t);
                                         if theme::draw_pill_toggle(ui, Id::new("set_hidevid"), &mut cfg.hide_video_files, t.accent, t.foreground).changed() {
                                             reload_dir = true;
                                             cfg_dirty = true;
@@ -2548,7 +2555,7 @@ pub fn render_active_modal(
                                     ui.add_space(8.0);
                                     ui.horizontal(|ui| {
                                         ui.set_height(26.0);
-                                        settings_label(ui, 165.0, "A-B Loop Button", t);
+                                        settings_label(ui, SETTINGS_LABEL_W, "A-B Loop Button", t);
                                         if theme::draw_pill_toggle(ui, Id::new("set_show_ab"), &mut cfg.show_ab_loop_button, t.accent, t.foreground).changed() {
                                             cfg_dirty = true;
                                         }
@@ -2556,7 +2563,7 @@ pub fn render_active_modal(
                                     ui.add_space(8.0);
                                     ui.horizontal(|ui| {
                                         ui.set_height(26.0);
-                                        settings_label(ui, 165.0, "Mono Button", t);
+                                        settings_label(ui, SETTINGS_LABEL_W, "Mono Button", t);
                                         if theme::draw_pill_toggle(ui, Id::new("set_show_mono"), &mut cfg.show_mono_button, t.accent, t.foreground).changed() {
                                             cfg_dirty = true;
                                         }
@@ -2566,8 +2573,9 @@ pub fn render_active_modal(
                                 SettingsTab::MediaStudio => {
                                     ui.horizontal(|ui| {
                                         ui.set_height(26.0);
-                                        settings_label(ui, 140.0, "Default Format", t);
+                                        settings_label(ui, SETTINGS_LABEL_W, "Default Format", t);
                                         egui::ComboBox::from_id_salt("set_dl_fmt")
+                                            .width(190.0)
                                             .selected_text(cfg.downloader.default_format.label())
                                             .show_ui(ui, |ui| {
                                                 for f in DownloadFormat::ALL {
@@ -2580,8 +2588,9 @@ pub fn render_active_modal(
                                     ui.add_space(8.0);
                                     ui.horizontal(|ui| {
                                         ui.set_height(26.0);
-                                        settings_label(ui, 140.0, "Playlist Mode", t);
+                                        settings_label(ui, SETTINGS_LABEL_W, "Playlist Mode", t);
                                         egui::ComboBox::from_id_salt("set_pl_mode")
+                                            .width(190.0)
                                             .selected_text(cfg.downloader.default_playlist_mode.label())
                                             .show_ui(ui, |ui| {
                                                 for pm in PlaylistMode::ALL {
@@ -2591,52 +2600,89 @@ pub fn render_active_modal(
                                                 }
                                             });
                                     });
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(26.0);
+                                        settings_label(ui, SETTINGS_LABEL_W, "Embed Metadata", t);
+                                        if theme::draw_pill_toggle(
+                                            ui,
+                                            Id::new("set_embed_meta"),
+                                            &mut cfg.downloader.embed_metadata,
+                                            t.accent,
+                                            t.foreground,
+                                        )
+                                        .changed()
+                                        {
+                                            cfg_dirty = true;
+                                        }
+                                    });
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(26.0);
+                                        settings_label(ui, SETTINGS_LABEL_W, "Embed Cover Art", t);
+                                        if theme::draw_pill_toggle(
+                                            ui,
+                                            Id::new("set_embed_thumb"),
+                                            &mut cfg.downloader.embed_thumbnail,
+                                            t.accent,
+                                            t.foreground,
+                                        )
+                                        .changed()
+                                        {
+                                            cfg_dirty = true;
+                                        }
+                                    });
+
                                     ui.add_space(12.0);
                                     ui.separator();
                                     ui.add_space(8.0);
+                                    ui.label(RichText::new("CLI Tools").strong().color(t.text));
+                                    ui.add_space(8.0);
 
+                                    for (lbl, path_ref, ok, target) in [
+                                        ("yt-dlp", &mut cfg.downloader.ytdlp_path, tool_status.ytdlp_ok, InstallToolTarget::YtDlp),
+                                        ("spotDL", &mut cfg.downloader.spotdl_path, tool_status.spotdl_ok, InstallToolTarget::SpotDl),
+                                        ("FFmpeg", &mut cfg.downloader.ffmpeg_path, tool_status.ffmpeg_ok, InstallToolTarget::Ffmpeg),
+                                    ] {
+                                        ui.horizontal(|ui| {
+                                            ui.set_height(28.0);
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            settings_label(ui, SETTINGS_LABEL_W, lbl, t);
+                                            if ui
+                                                .add_sized(
+                                                    Vec2::new(220.0, 24.0),
+                                                    egui::TextEdit::singleline(path_ref),
+                                                )
+                                                .changed()
+                                            {
+                                                cfg_dirty = true;
+                                            }
+                                            let (st_r, _) = ui.allocate_exact_size(
+                                                Vec2::new(54.0, 24.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            ui.painter().text(
+                                                Pos2::new(st_r.left(), st_r.center().y),
+                                                Align2::LEFT_CENTER,
+                                                if ok { "OK" } else { "Missing" },
+                                                FontId::proportional(12.0),
+                                                if ok { t.success } else { t.warning },
+                                            );
+                                            if !ok
+                                                && !inst_snap.active
+                                                && secondary_button(ui, "Install", t, glass_on, glass_op).clicked()
+                                            {
+                                                action = ModalAction::InstallTool(target);
+                                            }
+                                        });
+                                        ui.add_space(6.0);
+                                    }
+
+                                    ui.add_space(4.0);
                                     ui.horizontal(|ui| {
                                         ui.set_height(28.0);
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        settings_label(ui, 140.0, "yt-dlp", t);
-                                        if ui.add_sized(Vec2::new(220.0, 24.0), egui::TextEdit::singleline(&mut cfg.downloader.ytdlp_path)).changed() {
-                                            cfg_dirty = true;
-                                        }
-                                        ui.label(RichText::new(if tool_status.ytdlp_ok { "OK" } else { "Missing" }).color(if tool_status.ytdlp_ok { t.success } else { t.warning }));
-                                        if !tool_status.ytdlp_ok && !inst_snap.active && secondary_button(ui, "Install", t, glass_on, glass_op).clicked() {
-                                            action = ModalAction::InstallTool(InstallToolTarget::YtDlp);
-                                        }
-                                    });
-                                    ui.add_space(6.0);
-                                    ui.horizontal(|ui| {
-                                        ui.set_height(28.0);
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        settings_label(ui, 140.0, "spotDL", t);
-                                        if ui.add_sized(Vec2::new(220.0, 24.0), egui::TextEdit::singleline(&mut cfg.downloader.spotdl_path)).changed() {
-                                            cfg_dirty = true;
-                                        }
-                                        ui.label(RichText::new(if tool_status.spotdl_ok { "OK" } else { "Missing" }).color(if tool_status.spotdl_ok { t.success } else { t.warning }));
-                                        if !tool_status.spotdl_ok && !inst_snap.active && secondary_button(ui, "Install", t, glass_on, glass_op).clicked() {
-                                            action = ModalAction::InstallTool(InstallToolTarget::SpotDl);
-                                        }
-                                    });
-                                    ui.add_space(6.0);
-                                    ui.horizontal(|ui| {
-                                        ui.set_height(28.0);
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        settings_label(ui, 140.0, "FFmpeg", t);
-                                        if ui.add_sized(Vec2::new(220.0, 24.0), egui::TextEdit::singleline(&mut cfg.downloader.ffmpeg_path)).changed() {
-                                            cfg_dirty = true;
-                                        }
-                                        ui.label(RichText::new(if tool_status.ffmpeg_ok { "OK" } else { "Missing" }).color(if tool_status.ffmpeg_ok { t.success } else { t.warning }));
-                                        if !tool_status.ffmpeg_ok && !inst_snap.active && secondary_button(ui, "Install", t, glass_on, glass_op).clicked() {
-                                            action = ModalAction::InstallTool(InstallToolTarget::Ffmpeg);
-                                        }
-                                    });
-                                    ui.add_space(10.0);
-                                    ui.horizontal(|ui| {
-                                        ui.set_height(28.0);
-                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        settings_label(ui, SETTINGS_LABEL_W, "", t);
                                         if tool_status.any_missing()
                                             && primary_button(
                                                 ui,
@@ -2658,34 +2704,29 @@ pub fn render_active_modal(
                                     });
                                     if !inst_snap.status_line.is_empty() {
                                         ui.add_space(4.0);
-                                        ui.label(
-                                            RichText::new(&inst_snap.status_line)
-                                                .size(11.5)
-                                                .color(if inst_snap.active { t.accent } else { t.secondary }),
-                                        );
-                                    }
-
-                                    ui.add_space(10.0);
-                                    if ui.checkbox(&mut cfg.downloader.embed_metadata, "Embed Metadata").changed() {
-                                        cfg_dirty = true;
-                                    }
-                                    if ui.checkbox(&mut cfg.downloader.embed_thumbnail, "Embed Cover Art").changed() {
-                                        cfg_dirty = true;
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(SETTINGS_LABEL_W + 8.0);
+                                            ui.label(
+                                                RichText::new(&inst_snap.status_line)
+                                                    .size(11.5)
+                                                    .color(if inst_snap.active { t.accent } else { t.secondary }),
+                                            );
+                                        });
                                     }
                                 }
 
                                 SettingsTab::Integrations => {
                                     ui.horizontal(|ui| {
                                         ui.set_height(26.0);
-                                        settings_label(ui, 150.0, "Close to Tray", t);
+                                        settings_label(ui, SETTINGS_LABEL_W, "Close to Tray", t);
                                         if theme::draw_pill_toggle(ui, Id::new("set_close_tray"), &mut cfg.close_to_tray, t.accent, t.foreground).changed() {
                                             cfg_dirty = true;
                                         }
                                     });
-                                    ui.add_space(10.0);
+                                    ui.add_space(8.0);
                                     ui.horizontal(|ui| {
                                         ui.set_height(28.0);
-                                        settings_label(ui, 150.0, "Default Audio Player", t);
+                                        settings_label(ui, SETTINGS_LABEL_W, "Default Audio Player", t);
                                         if primary_button(ui, "Set as Default", t, true, glass_on, glass_op).clicked() {
                                             match tray::register_as_default_audio_player() {
                                                 Ok(msg) => st.default_app_status = Some((msg, false)),
@@ -2695,21 +2736,25 @@ pub fn render_active_modal(
                                     });
                                     if let Some((ref msg, is_err)) = st.default_app_status {
                                         ui.add_space(4.0);
-                                        ui.label(
-                                            RichText::new(msg)
-                                                .size(11.5)
-                                                .color(if is_err { t.warning } else { t.success }),
-                                        );
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(SETTINGS_LABEL_W + 8.0);
+                                            ui.label(
+                                                RichText::new(msg)
+                                                    .size(11.5)
+                                                    .color(if is_err { t.warning } else { t.success }),
+                                            );
+                                        });
                                     }
 
-                                    ui.add_space(14.0);
+                                    ui.add_space(12.0);
                                     ui.separator();
                                     ui.add_space(8.0);
                                     ui.label(RichText::new("Discord Rich Presence").strong().color(t.text));
-                                    ui.add_space(6.0);
+                                    ui.add_space(8.0);
                                     ui.horizontal(|ui| {
                                         ui.set_height(26.0);
-                                        settings_label(ui, 150.0, "Enable RPC", t);
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        settings_label(ui, SETTINGS_LABEL_W, "Discord RPC", t);
                                         if theme::draw_pill_toggle(
                                             ui,
                                             Id::new("set_discord_rpc"),
@@ -2721,15 +2766,11 @@ pub fn render_active_modal(
                                         {
                                             cfg_dirty = true;
                                         }
-                                        ui.add_space(8.0);
                                         let (dot_col, status_col) = match rpc_status {
                                             RpcConnectionStatus::Connected { .. } => {
                                                 (t.success, t.success)
                                             }
                                             RpcConnectionStatus::Error(_) => (t.warning, t.warning),
-                                            RpcConnectionStatus::MissingClientId => {
-                                                (t.accent, t.secondary)
-                                            }
                                             _ => (t.secondary.gamma_multiply(0.7), t.secondary),
                                         };
                                         let (dr, _) = ui.allocate_exact_size(
@@ -2743,79 +2784,65 @@ pub fn render_active_modal(
                                                 .color(status_col),
                                         );
                                     });
-                                    ui.add_space(6.0);
+                                    ui.add_space(8.0);
                                     ui.horizontal(|ui| {
-                                        ui.set_height(28.0);
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        settings_label(ui, 150.0, "Application ID", t);
-                                        let edit_w = (ui.available_width() - 102.0).max(140.0);
-                                        if ui
-                                            .add_sized(
-                                                Vec2::new(edit_w, 24.0),
-                                                egui::TextEdit::singleline(
-                                                    &mut cfg.discord_client_id,
-                                                )
-                                                .hint_text("Discord App ID"),
-                                            )
-                                            .changed()
-                                        {
-                                            cfg_dirty = true;
-                                        }
-                                        if secondary_button(ui, "Portal ↗", t, glass_on, glass_op)
-                                            .clicked()
-                                        {
-                                            let _ = open::that(
-                                                "https://discord.com/developers/applications",
-                                            );
-                                        }
-                                    });
-                                    ui.add_space(4.0);
-                                    ui.horizontal(|ui| {
-                                        ui.add_space(150.0);
-                                        if ui
-                                            .checkbox(
-                                                &mut cfg.discord_only_tagged_tracks,
-                                                "Only tagged songs",
-                                            )
-                                            .changed()
-                                        {
-                                            cfg_dirty = true;
-                                        }
-                                        ui.add_space(8.0);
-                                        if ui
-                                            .checkbox(
-                                                &mut cfg.discord_show_when_paused,
-                                                "Show when paused",
-                                            )
-                                            .changed()
+                                        ui.set_height(26.0);
+                                        settings_label(ui, SETTINGS_LABEL_W, "Only Tagged Songs", t);
+                                        if theme::draw_pill_toggle(
+                                            ui,
+                                            Id::new("set_discord_tagged"),
+                                            &mut cfg.discord_only_tagged_tracks,
+                                            t.accent,
+                                            t.foreground,
+                                        )
+                                        .changed()
                                         {
                                             cfg_dirty = true;
                                         }
                                     });
-                                    ui.add_space(2.0);
+                                    ui.add_space(8.0);
                                     ui.horizontal(|ui| {
-                                        ui.add_space(150.0);
-                                        if ui
-                                            .checkbox(
-                                                &mut cfg.discord_fetch_cover_art,
-                                                "Online cover art",
-                                            )
-                                            .changed()
+                                        ui.set_height(26.0);
+                                        settings_label(ui, SETTINGS_LABEL_W, "Show When Paused", t);
+                                        if theme::draw_pill_toggle(
+                                            ui,
+                                            Id::new("set_discord_paused"),
+                                            &mut cfg.discord_show_when_paused,
+                                            t.accent,
+                                            t.foreground,
+                                        )
+                                        .changed()
+                                        {
+                                            cfg_dirty = true;
+                                        }
+                                    });
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(26.0);
+                                        settings_label(ui, SETTINGS_LABEL_W, "Online Cover Art", t);
+                                        if theme::draw_pill_toggle(
+                                            ui,
+                                            Id::new("set_discord_cover"),
+                                            &mut cfg.discord_fetch_cover_art,
+                                            t.accent,
+                                            t.foreground,
+                                        )
+                                        .changed()
                                         {
                                             cfg_dirty = true;
                                         }
                                     });
 
-                                    ui.add_space(14.0);
+                                    ui.add_space(12.0);
                                     ui.separator();
                                     ui.add_space(8.0);
                                     ui.label(RichText::new("OpenExplorer").strong().color(t.text));
-                                    ui.add_space(6.0);
+                                    ui.add_space(8.0);
                                     ui.horizontal(|ui| {
                                         ui.set_height(28.0);
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        settings_label(ui, 150.0, "Executable", t);
-                                        let edit_w = (ui.available_width() - 96.0).max(140.0);
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        settings_label(ui, SETTINGS_LABEL_W, "Executable", t);
+                                        let edit_w = (ui.available_width() - 96.0).max(160.0);
                                         if ui.add_sized(
                                             Vec2::new(edit_w, 24.0),
                                             egui::TextEdit::singleline(&mut cfg.open_explorer_path)
@@ -2832,23 +2859,26 @@ pub fn render_active_modal(
                                     });
                                     if let Some(ref p) = st.detected_open_explorer {
                                         ui.add_space(3.0);
-                                        ui.label(
-                                            RichText::new(format!("Detected: {}", p.display()))
-                                                .size(11.0)
-                                                .color(t.success),
-                                        );
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(SETTINGS_LABEL_W + 8.0);
+                                            ui.label(
+                                                RichText::new(format!("Detected: {}", p.display()))
+                                                    .size(11.0)
+                                                    .color(t.success),
+                                            );
+                                        });
                                     }
 
-                                    ui.add_space(14.0);
+                                    ui.add_space(12.0);
                                     ui.separator();
                                     ui.add_space(8.0);
                                     ui.label(RichText::new("Genius Lookup").strong().color(t.text));
-                                    ui.add_space(6.0);
+                                    ui.add_space(8.0);
                                     ui.horizontal(|ui| {
                                         ui.set_height(28.0);
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        settings_label(ui, 150.0, "API Token", t);
-                                        let edit_w = (ui.available_width() - 126.0).max(140.0);
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        settings_label(ui, SETTINGS_LABEL_W, "API Token", t);
+                                        let edit_w = (ui.available_width() - 120.0).max(160.0);
                                         if ui.add_sized(
                                             Vec2::new(edit_w, 24.0),
                                             egui::TextEdit::singleline(&mut cfg.genius_api_token)
