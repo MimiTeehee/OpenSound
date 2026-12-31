@@ -269,15 +269,38 @@ impl SfSymbol {
     }
 }
 
-/// Rasterizes an SF Symbol SVG into a crisp 36×36 white-on-transparent `ColorImage`
-/// (exact 2× supersample for 18px UI display without mipmap downscale aliasing!)
-/// using Apple's unified SF Symbols optical em-box (`72.0` SVG units) and stripping the
-/// artificial outer `stroke='black'` from `sfsymbols-svg` so strokes stay razor-sharp.
-pub fn rasterize_sf_symbol(sym: SfSymbol) -> Option<ColorImage> {
-    const TEX_PX: u32 = 36;
-    const PAD_PX: f32 = 1.5;
+/// Quantizes a requested physical icon size into a clean mip bucket so thin SF Symbols
+/// (e.g. `Folder`, `ArrowDownCircle`) are always rasterized near 1:1 display resolution
+/// with zero bilinear downscale stroke dropout.
+#[inline]
+pub fn sf_tex_bucket(phys_px: f32) -> u32 {
+    let px = phys_px.ceil() as u32;
+    if px <= 16 {
+        16
+    } else if px <= 20 {
+        20
+    } else if px <= 24 {
+        24
+    } else if px <= 32 {
+        32
+    } else if px <= 48 {
+        48
+    } else {
+        64
+    }
+}
+
+/// Rasterizes an SF Symbol SVG at `tex_px × tex_px` into a linear-premultiplied white alpha mask
+/// (`Color32::from_rgba_premultiplied(a, a, a, a)`).
+///
+/// Using exact linear premultiplication (`r = g = b = a`) instead of `from_rgba_unmultiplied`
+/// prevents gamma-boosted white halos when tinting icons dark in Light Mode, while matching
+/// `tex_px` to the display mip bucket eliminates Nyquist stroke dropout on 1080p screens.
+pub fn rasterize_sf_symbol_px(sym: SfSymbol, tex_px: u32) -> Option<ColorImage> {
+    let tex_px = tex_px.clamp(12, 128);
+    let pad_px = (tex_px as f32 * 0.045).clamp(0.75, 2.5);
     const SF_OPTICAL_EM: f32 = 72.0;
-    let usable = TEX_PX as f32 - PAD_PX * 2.0;
+    let usable = (tex_px as f32 - pad_px * 2.0).max(4.0);
 
     // Strip the artificial 1px outer stroke present in brendanballon/sfsymbols-svg exports
     // so Apple's pure filled vector outlines stay razor-sharp and never bloat on 1080p!
@@ -300,52 +323,64 @@ pub fn rasterize_sf_symbol(sym: SfSymbol) -> Option<ColorImage> {
     let scale = (usable / SF_OPTICAL_EM)
         .min(usable / bw)
         .min(usable / bh);
-    let tx = (TEX_PX as f32 - bw * scale) * 0.5 - bx * scale;
-    let ty = (TEX_PX as f32 - bh * scale) * 0.5 - by * scale;
+    let tx = (tex_px as f32 - bw * scale) * 0.5 - bx * scale;
+    let ty = (tex_px as f32 - bh * scale) * 0.5 - by * scale;
 
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(TEX_PX, TEX_PX)?;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(tex_px, tex_px)?;
     let transform = resvg::tiny_skia::Transform::from_scale(scale, scale).post_translate(tx, ty);
     resvg::render(&tree, transform, &mut pixmap.as_mut());
 
     let raw = pixmap.data();
-    let mut pixels = Vec::with_capacity((TEX_PX * TEX_PX) as usize);
+    let mut pixels = Vec::with_capacity((tex_px * tex_px) as usize);
     for px in raw.chunks_exact(4) {
-        pixels.push(Color32::from_rgba_unmultiplied(255, 255, 255, px[3]));
+        let a = px[3];
+        pixels.push(Color32::from_rgba_premultiplied(a, a, a, a));
     }
 
     Some(ColorImage {
-        size: [TEX_PX as usize, TEX_PX as usize],
+        size: [tex_px as usize, tex_px as usize],
         pixels,
     })
 }
 
-fn tex_cache() -> &'static Mutex<HashMap<SfSymbol, TextureHandle>> {
-    static CACHE: OnceLock<Mutex<HashMap<SfSymbol, TextureHandle>>> = OnceLock::new();
+pub fn rasterize_sf_symbol(sym: SfSymbol) -> Option<ColorImage> {
+    rasterize_sf_symbol_px(sym, 32)
+}
+
+fn tex_cache() -> &'static Mutex<HashMap<(SfSymbol, u32), TextureHandle>> {
+    static CACHE: OnceLock<Mutex<HashMap<(SfSymbol, u32), TextureHandle>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn get_or_upload_texture(ctx: &egui::Context, sym: SfSymbol) -> Option<egui::TextureId> {
+fn get_or_upload_texture(ctx: &egui::Context, sym: SfSymbol, bucket_px: u32) -> Option<egui::TextureId> {
     let mut guard = tex_cache().lock().ok()?;
-    if let Some(handle) = guard.get(&sym) {
+    if let Some(handle) = guard.get(&(sym, bucket_px)) {
         return Some(handle.id());
     }
-    let img = rasterize_sf_symbol(sym)?;
+    let img = rasterize_sf_symbol_px(sym, bucket_px)?;
     let handle = ctx.load_texture(
-        format!("sf_svg_{:?}", sym),
+        format!("sf_svg_{:?}_{}", sym, bucket_px),
         img,
         TextureOptions::LINEAR,
     );
     let id = handle.id();
-    guard.insert(sym, handle);
+    guard.insert((sym, bucket_px), handle);
     Some(id)
 }
 
 /// Paints an authentic `brendanballon/sfsymbols-svg` SF Symbol centered inside `rect` with dynamic tint `color`.
 #[inline]
 pub fn paint_sf(p: &Painter, sym: SfSymbol, rect: Rect, color: Color32) {
-    let side = rect.width().min(rect.height());
-    let draw_r = Rect::from_center_size(rect.center(), Vec2::splat(side));
-    if let Some(tex_id) = get_or_upload_texture(p.ctx(), sym) {
+    let side = rect.width().min(rect.height()).max(1.0);
+    let ppp = p.ctx().pixels_per_point().max(0.5);
+    let bucket = sf_tex_bucket(side * ppp);
+    let snapped_side = (side * ppp).round().max(1.0) / ppp;
+    let snapped_min = Pos2::new(
+        ((rect.center().x - snapped_side * 0.5) * ppp).round() / ppp,
+        ((rect.center().y - snapped_side * 0.5) * ppp).round() / ppp,
+    );
+    let draw_r = Rect::from_min_size(snapped_min, Vec2::splat(snapped_side));
+    if let Some(tex_id) = get_or_upload_texture(p.ctx(), sym, bucket) {
         p.image(
             tex_id,
             draw_r,
@@ -359,10 +394,13 @@ pub fn paint_sf(p: &Painter, sym: SfSymbol, rect: Rect, color: Color32) {
 /// (used for smooth animated disclosure chevrons & vertical ellipsis!).
 #[allow(dead_code)]
 pub fn paint_sf_rotated(p: &Painter, sym: SfSymbol, rect: Rect, color: Color32, angle_rad: f32) {
-    let Some(tex_id) = get_or_upload_texture(p.ctx(), sym) else {
+    let side = rect.width().min(rect.height()).max(1.0);
+    let ppp = p.ctx().pixels_per_point().max(0.5);
+    let bucket = sf_tex_bucket(side * ppp);
+    let Some(tex_id) = get_or_upload_texture(p.ctx(), sym, bucket) else {
         return;
     };
-    let half = rect.width().min(rect.height()) * 0.5;
+    let half = side * 0.5;
     let c = rect.center();
     let (sin_a, cos_a) = angle_rad.sin_cos();
     let rot = |dx: f32, dy: f32| -> Pos2 {
@@ -391,7 +429,7 @@ mod tests {
         for &sym in SfSymbol::ALL {
             let img = rasterize_sf_symbol(sym)
                 .unwrap_or_else(|| panic!("Failed to rasterize SF symbol {:?}", sym));
-            assert_eq!(img.size, [36, 36]);
+            assert_eq!(img.size, [32, 32]);
             let non_empty = img.pixels.iter().filter(|c| c.a() > 20).count();
             assert!(
                 non_empty > 8,
@@ -399,6 +437,18 @@ mod tests {
                 sym,
                 non_empty
             );
+            // Verify strict linear premultiplication (r == g == b == a) for zero Light Mode halos
+            for px in &img.pixels {
+                assert_eq!(px.r(), px.a());
+                assert_eq!(px.g(), px.a());
+                assert_eq!(px.b(), px.a());
+            }
+        }
+        // Also verify thin icons at 16px mip bucket have strong stroke coverage
+        for sym in [SfSymbol::Folder, SfSymbol::ArrowDownCircle] {
+            let img16 = rasterize_sf_symbol_px(sym, 16).unwrap();
+            let solid = img16.pixels.iter().filter(|c| c.a() >= 80).count();
+            assert!(solid >= 24, "{sym:?} at 16px too faint ({solid} pixels)");
         }
     }
 }

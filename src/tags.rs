@@ -3,9 +3,10 @@
 //! RIFF `ID3 ` ID3v2 chunk while preserving PCM `data` bit-for-bit).
 
 use lofty::config::WriteOptions;
-use lofty::file::{AudioFile, FileType, TaggedFileExt};
+use lofty::file::{AudioFile, FileType, TaggedFile, TaggedFileExt};
 use lofty::picture::{MimeType, Picture, PictureType};
 use lofty::prelude::{Accessor, ItemKey};
+use lofty::probe::Probe;
 use lofty::tag::{ItemValue, Tag, TagItem, TagType};
 use std::path::Path;
 
@@ -171,9 +172,25 @@ fn extract_from_tag(tag: &Tag, dst: &mut TrackTags) {
     }
 }
 
+/// Opens an audio file by inspecting its **actual container magic bytes first**
+/// (`Probe::open(path)?.guess_file_type()?.read()`), falling back to extension-based reading.
+///
+/// This seamlessly handles misnamed downloads—such as AAC/MP4 (`ftypisom`) tracks saved with
+/// a `.mp3` extension—so both metadata probing and tag writing work reliably without error.
+fn open_tagged_file_smart(path: &Path) -> Result<TaggedFile, String> {
+    if let Ok(probe) = Probe::open(path) {
+        if let Ok(guessed) = probe.guess_file_type() {
+            if let Ok(tf) = guessed.read() {
+                return Ok(tf);
+            }
+        }
+    }
+    lofty::read_from_path(path).map_err(|e| format!("read {}: {e}", path.display()))
+}
+
 /// Fast metadata + audio properties probe for the file list table and tag editor.
 pub fn probe_file(path: &Path) -> ProbeResult {
-    let Ok(tf) = lofty::read_from_path(path) else {
+    let Ok(tf) = open_tagged_file_smart(path) else {
         return ProbeResult::default();
     };
     let props = tf.properties();
@@ -206,7 +223,7 @@ pub fn probe_file(path: &Path) -> ProbeResult {
 
 /// Reads embedded cover art image bytes (if present) from any tagged audio file (including WAV ID3v2).
 pub fn read_cover_art(path: &Path) -> Option<Vec<u8>> {
-    let tf = lofty::read_from_path(path).ok()?;
+    let tf = open_tagged_file_smart(path).ok()?;
     for tag in tf.tags() {
         if let Some(pic) = tag.pictures().first() {
             return Some(pic.data().to_vec());
@@ -376,7 +393,7 @@ fn detect_image_mime(bytes: &[u8]) -> MimeType {
 /// **and** `TagType::RiffInfo` (RIFF `LIST/INFO` chunk — for universal Windows
 /// Explorer / DAW compatibility).
 pub fn write_tag_patch(path: &Path, patch: &TagPatch) -> Result<(), String> {
-    let mut tf = lofty::read_from_path(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut tf = open_tagged_file_smart(path)?;
     let ftype = tf.file_type();
 
     if ftype == FileType::Wav {
@@ -396,7 +413,12 @@ pub fn write_tag_patch(path: &Path, patch: &TagPatch) -> Result<(), String> {
             apply_fields_to_tag(riff, patch, true);
         }
 
-        tf.save_to_path(path, WriteOptions::default())
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|e| format!("open WAV {}: {e}", path.display()))?;
+        tf.save_to(&mut file, WriteOptions::default())
             .map_err(|e| format!("save WAV {}: {e}", path.display()))?;
         return Ok(());
     }
@@ -408,7 +430,14 @@ pub fn write_tag_patch(path: &Path, patch: &TagPatch) -> Result<(), String> {
     if let Some(tag) = tf.tag_mut(primary_ty) {
         apply_fields_to_tag(tag, patch, false);
     }
-    tf.save_to_path(path, WriteOptions::default())
+    // Use `save_to(&mut File)` with `tf.file_type()` already probed by magic bytes so lofty
+    // writes the container's true format (e.g. MP4 `ilst` atoms even if extension is `.mp3`!).
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    tf.save_to(&mut file, WriteOptions::default())
         .map_err(|e| format!("save {}: {e}", path.display()))
 }
 
@@ -561,5 +590,31 @@ mod tests {
         assert_eq!(p2.track.as_deref(), Some("3"));
         assert_eq!(p2.artist.as_deref(), Some("Lucy Bedroque"));
         assert_eq!(p2.title.as_deref(), Some("I Am"));
+    }
+
+    #[test]
+    fn smart_tag_probe_and_write_handles_misnamed_container_with_parens_and_dots() {
+        // Simulates a container saved with a mismatched `.mp3` extension and `(Prod. with3r)` in the filename
+        let tmp = std::env::temp_dir().join(format!(
+            "Spira Me - PhD (Prod. with3r) _{}.mp3",
+            std::process::id()
+        ));
+        let pcm: Vec<i16> = (0..2400).map(|i| ((i * 23) % 8000) as i16).collect();
+        std::fs::write(&tmp, build_minimal_pcm_wav(&pcm)).unwrap();
+
+        let patch = TagPatch {
+            title: Some("PhD".to_string()),
+            artist: Some("Spira Me".to_string()),
+            album: Some("Single".to_string()),
+            ..Default::default()
+        };
+        write_tag_patch(&tmp, &patch)
+            .expect("content-sniffed write_tag_patch must succeed even on misnamed .mp3 container");
+
+        let probed = probe_file(&tmp);
+        assert_eq!(probed.tags.title, "PhD");
+        assert_eq!(probed.tags.artist, "Spira Me");
+        assert_eq!(probed.tags.album, "Single");
+        let _ = std::fs::remove_file(&tmp);
     }
 }

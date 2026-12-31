@@ -738,8 +738,10 @@ pub fn pick_media_files_dialog(_initial: Option<&Path>) -> Vec<PathBuf> {
     Vec::new()
 }
 
-/// Renders a Liquid Glass modal (`Order::Middle` full-screen backdrop scrim + single
-/// `Order::Foreground` Liquid Glass card & interactive UI) using the real `glass_opacity`.
+/// Renders a Liquid Glass modal with both backdrop scrim and modal card at `Order::Middle`
+/// (with `ctx.move_to_top` keeping the card strictly above the backdrop), so every `ComboBox`
+/// dropdown and right-click `.context_menu(...)` popup at `Order::Foreground` floats cleanly
+/// ON TOP of the modal with zero z-order occlusion!
 #[allow(clippy::too_many_arguments)]
 fn render_glass_modal(
     ctx: &egui::Context,
@@ -753,7 +755,8 @@ fn render_glass_modal(
     glass_opacity: f32,
     body: impl FnOnce(&mut Ui, &mut bool),
 ) -> bool {
-    let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let popup_open = ctx.memory(|m| m.any_popup_open());
+    let mut close = !popup_open && ctx.input(|i| i.key_pressed(egui::Key::Escape));
     let screen = ctx.screen_rect();
     let max_w = (screen.width() - 28.0).max(260.0);
     let max_h = (screen.height() - 28.0).max(220.0);
@@ -762,7 +765,7 @@ fn render_glass_modal(
     let card_rect = Rect::from_center_size(screen.center(), Vec2::new(w, h));
 
     // Layer 1: Full-screen Modal Backdrop Scrim at `Order::Middle` (strictly blocks clicks/drags
-    // behind the modal while allowing the `Order::Foreground` GPU Liquid Glass card to refract it).
+    // behind the modal while staying underneath the card and underneath `Order::Foreground` popups).
     let scrim_alpha = if t.dark { 96 } else { 58 };
     egui::Area::new(Id::new(format!("{id}_backdrop")))
         .order(Order::Middle)
@@ -771,15 +774,18 @@ fn render_glass_modal(
             let (r, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
             ui.painter()
                 .rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha(scrim_alpha));
-            if resp.clicked() && !resp.interact_pointer_pos().is_some_and(|p| card_rect.contains(p))
+            if !popup_open
+                && resp.clicked()
+                && !resp.interact_pointer_pos().is_some_and(|p| card_rect.contains(p))
             {
                 close = true;
             }
         });
 
-    // Layer 2: Single `Order::Foreground` Liquid Glass Card + Interactive Modal Content
-    egui::Area::new(Id::new(format!("{id}_content")))
-        .order(Order::Foreground)
+    // Layer 2: Liquid Glass Card + Interactive Modal Content at `Order::Middle` (kept strictly
+    // above the backdrop via `move_to_top`, leaving `Order::Foreground` free for ComboBox & context menus!)
+    let content_area = egui::Area::new(Id::new(format!("{id}_content")))
+        .order(Order::Middle)
         .fixed_pos(card_rect.min)
         .show(ctx, |ui| {
             theme::paint_liquid_glass_panel(
@@ -857,6 +863,7 @@ fn render_glass_modal(
                     body(ui, &mut close);
                 });
         });
+    ctx.move_to_top(content_area.response.layer_id);
 
     close
 }
@@ -1156,12 +1163,13 @@ pub fn render_media_studio_pane(
                 StudioTab::Download => {
                     ui.label(RichText::new("URLs").size(12.0).color(t.secondary));
                     ui.add_space(4.0);
-                    ui.add_sized(
+                    let urls_resp = ui.add_sized(
                         Vec2::new(ui.available_width(), 92.0),
                         egui::TextEdit::multiline(&mut ms.urls_input)
                             .id(Id::new("studio_urls_input"))
                             .hint_text("https://..."),
                     );
+                    theme::attach_text_edit_context_menu(&urls_resp, &mut ms.urls_input, false);
                     ui.add_space(10.0);
 
                     // Crisp vertically centered Engine / Format / Playlist controls
@@ -1249,13 +1257,13 @@ pub fn render_media_studio_pane(
                         ui.label(RichText::new("Folder").size(12.0).color(t.secondary));
                         let mut dir_str = ms.output_dir.display().to_string();
                         let edit_w = (ui.available_width() - 170.0).max(120.0);
-                        if ui
-                            .add_sized(
-                                Vec2::new(edit_w, 26.0),
-                                egui::TextEdit::singleline(&mut dir_str)
-                                    .id(Id::new("studio_dl_dir")),
-                            )
-                            .changed()
+                        let dl_dir_resp = ui.add_sized(
+                            Vec2::new(edit_w, 26.0),
+                            egui::TextEdit::singleline(&mut dir_str)
+                                .id(Id::new("studio_dl_dir")),
+                        );
+                        if dl_dir_resp.changed()
+                            || theme::attach_text_edit_context_menu(&dl_dir_resp, &mut dir_str, false)
                         {
                             ms.output_dir = PathBuf::from(dir_str);
                         }
@@ -1556,13 +1564,13 @@ pub fn render_media_studio_pane(
                         if !ms.conv_same_dir {
                             let mut ds = ms.conv_custom_dir.display().to_string();
                             let edit_w = (ui.available_width() - 96.0).max(120.0);
-                            if ui
-                                .add_sized(
-                                    Vec2::new(edit_w, 26.0),
-                                    egui::TextEdit::singleline(&mut ds)
-                                        .id(Id::new("studio_conv_dir")),
-                                )
-                                .changed()
+                            let conv_dir_resp = ui.add_sized(
+                                Vec2::new(edit_w, 26.0),
+                                egui::TextEdit::singleline(&mut ds)
+                                    .id(Id::new("studio_conv_dir")),
+                            );
+                            if conv_dir_resp.changed()
+                                || theme::attach_text_edit_context_menu(&conv_dir_resp, &mut ds, false)
                             {
                                 ms.conv_custom_dir = PathBuf::from(ds);
                             }
@@ -1731,6 +1739,11 @@ pub fn render_active_modal(
                                             Vec2::new(q_w, 24.0),
                                             egui::TextEdit::singleline(&mut st.lookup_query)
                                                 .hint_text(hint),
+                                        );
+                                        theme::attach_text_edit_context_menu(
+                                            &q_resp,
+                                            &mut st.lookup_query,
+                                            false,
                                         );
                                         let enter_q = q_resp.lost_focus()
                                             && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -1999,7 +2012,9 @@ pub fn render_active_modal(
                                                 Vec2::new(field_w, 24.0),
                                                 egui::TextEdit::singleline(val).hint_text(hint),
                                             );
-                                            if resp.changed() {
+                                            if resp.changed()
+                                                || theme::attach_text_edit_context_menu(&resp, val, false)
+                                            {
                                                 touched[idx] = true;
                                             }
                                         });
@@ -2013,11 +2028,13 @@ pub fn render_active_modal(
                                     ui.horizontal(|ui| {
                                         let half = ((field_w - 58.0) * 0.5).max(58.0);
                                         ui.add_sized(Vec2::new(82.0, 24.0), egui::Label::new(RichText::new("Track #").size(12.5).color(t.secondary)));
-                                        if ui.add_sized(Vec2::new(half, 24.0), egui::TextEdit::singleline(&mut st.track).hint_text(if !single && st.mixed[4] && !st.touched[4] { "<keep>" } else { "e.g. 1/12" })).changed() {
+                                        let tr_r = ui.add_sized(Vec2::new(half, 24.0), egui::TextEdit::singleline(&mut st.track).hint_text(if !single && st.mixed[4] && !st.touched[4] { "<keep>" } else { "e.g. 1/12" }));
+                                        if tr_r.changed() || theme::attach_text_edit_context_menu(&tr_r, &mut st.track, false) {
                                             st.touched[4] = true;
                                         }
                                         ui.add_sized(Vec2::new(50.0, 24.0), egui::Label::new(RichText::new("Year").size(12.5).color(t.secondary)));
-                                        if ui.add_sized(Vec2::new(half, 24.0), egui::TextEdit::singleline(&mut st.year).hint_text(if !single && st.mixed[6] && !st.touched[6] { "<keep>" } else { "2026" })).changed() {
+                                        let yr_r = ui.add_sized(Vec2::new(half, 24.0), egui::TextEdit::singleline(&mut st.year).hint_text(if !single && st.mixed[6] && !st.touched[6] { "<keep>" } else { "2026" }));
+                                        if yr_r.changed() || theme::attach_text_edit_context_menu(&yr_r, &mut st.year, false) {
                                             st.touched[6] = true;
                                         }
                                     });
@@ -2025,11 +2042,13 @@ pub fn render_active_modal(
                                     ui.horizontal(|ui| {
                                         let half = ((field_w - 58.0) * 0.5).max(58.0);
                                         ui.add_sized(Vec2::new(82.0, 24.0), egui::Label::new(RichText::new("BPM").size(12.5).color(t.secondary)));
-                                        if ui.add_sized(Vec2::new(half, 24.0), egui::TextEdit::singleline(&mut st.bpm).hint_text(if !single && st.mixed[8] && !st.touched[8] { "<keep>" } else { "140" })).changed() {
+                                        let bpm_r = ui.add_sized(Vec2::new(half, 24.0), egui::TextEdit::singleline(&mut st.bpm).hint_text(if !single && st.mixed[8] && !st.touched[8] { "<keep>" } else { "140" }));
+                                        if bpm_r.changed() || theme::attach_text_edit_context_menu(&bpm_r, &mut st.bpm, false) {
                                             st.touched[8] = true;
                                         }
                                         ui.add_sized(Vec2::new(50.0, 24.0), egui::Label::new(RichText::new("Key").size(12.5).color(t.secondary)));
-                                        if ui.add_sized(Vec2::new(half, 24.0), egui::TextEdit::singleline(&mut st.key).hint_text(if !single && st.mixed[9] && !st.touched[9] { "<keep>" } else { "Fm" })).changed() {
+                                        let key_r = ui.add_sized(Vec2::new(half, 24.0), egui::TextEdit::singleline(&mut st.key).hint_text(if !single && st.mixed[9] && !st.touched[9] { "<keep>" } else { "Fm" }));
+                                        if key_r.changed() || theme::attach_text_edit_context_menu(&key_r, &mut st.key, false) {
                                             st.touched[9] = true;
                                         }
                                     });
@@ -2094,18 +2113,22 @@ pub fn render_active_modal(
                 |ui, close_flag| {
                     ui.horizontal_wrapped(|ui| {
                         ui.add_sized(Vec2::new(66.0, 24.0), egui::Label::new(RichText::new("Find").color(t.secondary)));
-                        ui.add_sized(Vec2::new(160.0, 24.0), egui::TextEdit::singleline(&mut br.spec.find).hint_text("e.g. (BEAT) "));
+                        let r1 = ui.add_sized(Vec2::new(160.0, 24.0), egui::TextEdit::singleline(&mut br.spec.find).hint_text("e.g. (BEAT) "));
+                        theme::attach_text_edit_context_menu(&r1, &mut br.spec.find, false);
                         ui.add_sized(Vec2::new(56.0, 24.0), egui::Label::new(RichText::new("Replace").color(t.secondary)));
-                        ui.add_sized(Vec2::new(160.0, 24.0), egui::TextEdit::singleline(&mut br.spec.replace));
+                        let r2 = ui.add_sized(Vec2::new(160.0, 24.0), egui::TextEdit::singleline(&mut br.spec.replace));
+                        theme::attach_text_edit_context_menu(&r2, &mut br.spec.replace, false);
                         ui.checkbox(&mut br.spec.case_sensitive, "Match case");
                     });
                     ui.add_space(5.0);
 
                     ui.horizontal_wrapped(|ui| {
                         ui.add_sized(Vec2::new(66.0, 24.0), egui::Label::new(RichText::new("Prefix").color(t.secondary)));
-                        ui.add_sized(Vec2::new(120.0, 24.0), egui::TextEdit::singleline(&mut br.spec.prefix));
+                        let r3 = ui.add_sized(Vec2::new(120.0, 24.0), egui::TextEdit::singleline(&mut br.spec.prefix));
+                        theme::attach_text_edit_context_menu(&r3, &mut br.spec.prefix, false);
                         ui.add_sized(Vec2::new(44.0, 24.0), egui::Label::new(RichText::new("Suffix").color(t.secondary)));
-                        ui.add_sized(Vec2::new(120.0, 24.0), egui::TextEdit::singleline(&mut br.spec.suffix));
+                        let r4 = ui.add_sized(Vec2::new(120.0, 24.0), egui::TextEdit::singleline(&mut br.spec.suffix));
+                        theme::attach_text_edit_context_menu(&r4, &mut br.spec.suffix, false);
                         egui::ComboBox::from_id_salt("ren_case_cb")
                             .selected_text(br.spec.case_mode.label())
                             .show_ui(ui, |ui| {
@@ -2138,11 +2161,12 @@ pub fn render_active_modal(
 
                     ui.horizontal_wrapped(|ui| {
                         ui.add_sized(Vec2::new(66.0, 24.0), egui::Label::new(RichText::new("From Tags").color(t.secondary)));
-                        ui.add_sized(
+                        let r_tpl = ui.add_sized(
                             Vec2::new(220.0, 24.0),
                             egui::TextEdit::singleline(&mut br.spec.tag_template)
                                 .hint_text("%artist% - %title%  (optional)"),
                         );
+                        theme::attach_text_edit_context_menu(&r_tpl, &mut br.spec.tag_template, false);
                         for (lbl, tpl) in [
                             ("Artist - Title", "%artist% - %title%"),
                             ("# - Title", "%track% - %title%"),
@@ -2705,12 +2729,12 @@ pub fn render_active_modal(
                                             ui.set_height(28.0);
                                             ui.spacing_mut().item_spacing.x = 8.0;
                                             settings_label(ui, SETTINGS_LABEL_W, lbl, t);
-                                            if ui
-                                                .add_sized(
-                                                    Vec2::new(220.0, 24.0),
-                                                    egui::TextEdit::singleline(path_ref),
-                                                )
-                                                .changed()
+                                            let tool_r = ui.add_sized(
+                                                Vec2::new(220.0, 24.0),
+                                                egui::TextEdit::singleline(path_ref),
+                                            );
+                                            if tool_r.changed()
+                                                || theme::attach_text_edit_context_menu(&tool_r, path_ref, false)
                                             {
                                                 cfg_dirty = true;
                                             }
@@ -2900,11 +2924,18 @@ pub fn render_active_modal(
                                         ui.spacing_mut().item_spacing.x = 8.0;
                                         settings_label(ui, SETTINGS_LABEL_W, "Executable", t);
                                         let edit_w = (ui.available_width() - 96.0).max(160.0);
-                                        if ui.add_sized(
+                                        let oe_r = ui.add_sized(
                                             Vec2::new(edit_w, 24.0),
                                             egui::TextEdit::singleline(&mut cfg.open_explorer_path)
                                                 .hint_text("Auto-detect"),
-                                        ).changed() {
+                                        );
+                                        if oe_r.changed()
+                                            || theme::attach_text_edit_context_menu(
+                                                &oe_r,
+                                                &mut cfg.open_explorer_path,
+                                                false,
+                                            )
+                                        {
                                             cfg_dirty = true;
                                         }
                                         if secondary_button(ui, "Browse…", t, glass_on, glass_op).clicked() {
@@ -2936,12 +2967,19 @@ pub fn render_active_modal(
                                         ui.spacing_mut().item_spacing.x = 8.0;
                                         settings_label(ui, SETTINGS_LABEL_W, "API Token", t);
                                         let edit_w = (ui.available_width() - 120.0).max(160.0);
-                                        if ui.add_sized(
+                                        let gn_r = ui.add_sized(
                                             Vec2::new(edit_w, 24.0),
                                             egui::TextEdit::singleline(&mut cfg.genius_api_token)
                                                 .password(true)
                                                 .hint_text("Optional"),
-                                        ).changed() {
+                                        );
+                                        if gn_r.changed()
+                                            || theme::attach_text_edit_context_menu(
+                                                &gn_r,
+                                                &mut cfg.genius_api_token,
+                                                true,
+                                            )
+                                        {
                                             cfg_dirty = true;
                                         }
                                         if secondary_button(ui, "Get Token ↗", t, glass_on, glass_op).clicked() {

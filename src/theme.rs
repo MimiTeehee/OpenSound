@@ -70,7 +70,7 @@ impl TahoeTheme {
             border: Color32::from_rgb(0xD2, 0xD2, 0xD7),
             disabled: Color32::from_rgb(0xAE, 0xAE, 0xB4),
             text: Color32::from_rgb(0x1D, 0x1D, 0x1F),
-            secondary: Color32::from_rgb(0x86, 0x86, 0x8B),
+            secondary: Color32::from_rgb(0x63, 0x63, 0x68),
             accent: Color32::from_rgb(0x00, 0x7A, 0xFF),
             accent_hover: Color32::from_rgb(0x33, 0x95, 0xFF),
             warning: Color32::from_rgb(0xFF, 0x3B, 0x30),
@@ -1464,7 +1464,7 @@ pub fn draw_segmented_glass_tabs(
     t: &TahoeTheme,
 ) -> (Rect, Option<usize>) {
     let count = tabs.len().max(1);
-    let (outer, _) = ui.allocate_exact_size(Vec2::new(width.max(120.0), height), egui::Sense::hover());
+    let (outer, _) = ui.allocate_exact_size(Vec2::new(width.max(64.0), height), egui::Sense::hover());
     let rad = CornerRadius::same(((height * 0.5).floor()).clamp(0.0, 255.0) as u8);
 
     // Subtle recessed translucent glass track with delicate 0.6px rim (zero pasted-on white bar)
@@ -1520,8 +1520,38 @@ pub fn draw_segmented_glass_tabs(
         StrokeKind::Middle,
     );
 
+    // Responsive fit check across ALL tabs so both tabs share identical density (never half-clipped!)
+    let normal_font = FontId::proportional(12.0);
+    let compact_font = FontId::proportional(10.5);
+    let max_normal_w = tabs
+        .iter()
+        .map(|(_, lbl)| {
+            13.0 + 5.0
+                + ui.painter()
+                    .layout_no_wrap((*lbl).to_string(), normal_font.clone(), t.text)
+                    .size()
+                    .x
+        })
+        .fold(0.0f32, f32::max);
+    let max_compact_w = tabs
+        .iter()
+        .map(|(_, lbl)| {
+            11.5 + 3.0
+                + ui.painter()
+                    .layout_no_wrap((*lbl).to_string(), compact_font.clone(), t.text)
+                    .size()
+                    .x
+        })
+        .fold(0.0f32, f32::max);
+    let (show_label, font, ic_sz, gap) = if seg_w >= max_normal_w + 10.0 {
+        (true, normal_font, 13.0f32, 5.0f32)
+    } else if seg_w >= max_compact_w + 8.0 {
+        (true, compact_font, 11.5f32, 3.0f32)
+    } else {
+        (false, compact_font, 14.0f32, 0.0f32)
+    };
+
     let mut clicked_tab = None;
-    let font = FontId::proportional(12.0);
     for (i, &(sym, lbl)) in tabs.iter().enumerate() {
         let seg_r = Rect::from_min_size(
             Pos2::new(inner.left() + i as f32 * seg_w, inner.top()),
@@ -1551,36 +1581,193 @@ pub fn draw_segmented_glass_tabs(
             t.secondary
         };
 
-        let g = ui.painter().layout_no_wrap(lbl.to_string(), font.clone(), col);
-        let ic_sz = 13.0f32;
-        let gap = 5.0f32;
+        let seg_p = ui.painter().with_clip_rect(seg_r.intersect(ui.painter().clip_rect()));
         let has_dot = badge_dot_idx == Some(i);
-        let dot_w = if has_dot { 9.0 } else { 0.0 };
-        let content_w = ic_sz + gap + g.size().x + dot_w;
-        let start_x = seg_r.center().x - content_w * 0.5;
-        let ic_r = Rect::from_center_size(
-            Pos2::new(start_x + ic_sz * 0.5, seg_r.center().y),
-            Vec2::splat(ic_sz),
-        );
-        draw_sf(ui.painter(), sym, ic_r, 12.5, col);
-        ui.painter().galley(
-            Pos2::new(start_x + ic_sz + gap, seg_r.center().y - g.size().y * 0.5),
-            g,
-            col,
-        );
-        if has_dot {
-            let dot_c = Pos2::new(start_x + content_w - 3.0, seg_r.center().y);
-            ui.painter()
-                .circle_filled(dot_c, 4.5, t.success.gamma_multiply(0.28));
-            ui.painter().circle_filled(dot_c, 2.7, t.success);
+        if show_label {
+            let g = seg_p.layout_no_wrap(lbl.to_string(), font.clone(), col);
+            let dot_w = if has_dot { 8.0 } else { 0.0 };
+            let content_w = ic_sz + gap + g.size().x + dot_w;
+            let start_x = seg_r.center().x - content_w * 0.5;
+            let ic_r = Rect::from_center_size(
+                Pos2::new(start_x + ic_sz * 0.5, seg_r.center().y),
+                Vec2::splat(ic_sz),
+            );
+            draw_sf(&seg_p, sym, ic_r, ic_sz, col);
+            seg_p.galley(
+                Pos2::new(start_x + ic_sz + gap, seg_r.center().y - g.size().y * 0.5),
+                g,
+                col,
+            );
+            if has_dot {
+                let dot_c = Pos2::new(start_x + content_w - 3.0, seg_r.center().y);
+                seg_p.circle_filled(dot_c, 4.5, t.success.gamma_multiply(0.28));
+                seg_p.circle_filled(dot_c, 2.7, t.success);
+            }
+        } else {
+            // Ultra-narrow sidebar: crisp centered SF symbol + hover tooltip
+            let ic_r = Rect::from_center_size(seg_r.center(), Vec2::splat(ic_sz));
+            draw_sf(&seg_p, sym, ic_r, ic_sz, col);
+            if has_dot {
+                let dot_c = Pos2::new(ic_r.right() + 2.0, ic_r.top() + 2.0);
+                seg_p.circle_filled(dot_c, 4.0, t.success.gamma_multiply(0.28));
+                seg_p.circle_filled(dot_c, 2.5, t.success);
+            }
         }
 
+        let resp = if !show_label {
+            resp.on_hover_text(lbl)
+        } else {
+            resp
+        };
         if resp.clicked() {
             clicked_tab = Some(i);
         }
     }
 
     (outer, clicked_tab)
+}
+
+/// Attaches a native right-click Cut / Copy / Paste / Select All / Clear context menu to any
+/// `egui::TextEdit` response so right-clicking inside ANY text input field works cleanly.
+/// Returns `true` if the buffer was modified (Cut, Paste, or Clear).
+pub fn attach_text_edit_context_menu(
+    resp: &egui::Response,
+    text: &mut String,
+    is_password: bool,
+) -> bool {
+    let mut changed = false;
+    let ctx = resp.ctx.clone();
+    let id = resp.id;
+
+    resp.context_menu(|ui| {
+        ui.set_min_width(140.0);
+
+        let char_len = text.chars().count();
+        let (sel_start, sel_end) = egui::TextEdit::load_state(&ctx, id)
+            .and_then(|s| s.cursor.char_range())
+            .map(|r| {
+                let a = r.primary.index.min(char_len);
+                let b = r.secondary.index.min(char_len);
+                (a.min(b), a.max(b))
+            })
+            .unwrap_or((char_len, char_len));
+        let has_sel = sel_end > sel_start;
+
+        let char_to_byte = |s: &str, idx: usize| -> usize {
+            s.char_indices()
+                .nth(idx)
+                .map(|(b, _)| b)
+                .unwrap_or(s.len())
+        };
+
+        if !is_password {
+            if ui
+                .add_enabled(!text.is_empty(), egui::Button::new("Cut"))
+                .clicked()
+            {
+                let (s, e) = if has_sel {
+                    (sel_start, sel_end)
+                } else {
+                    (0, char_len)
+                };
+                let bs = char_to_byte(text, s);
+                let be = char_to_byte(text, e);
+                let snippet = text[bs..be].to_string();
+                let _ = crate::dnd::set_clipboard_text(&snippet);
+                ctx.copy_text(snippet);
+                text.replace_range(bs..be, "");
+                if let Some(mut st) = egui::TextEdit::load_state(&ctx, id) {
+                    st.cursor
+                        .set_char_range(Some(egui::text::CCursorRange::one(
+                            egui::text::CCursor::new(s),
+                        )));
+                    st.store(&ctx, id);
+                }
+                resp.request_focus();
+                changed = true;
+                ui.close_menu();
+            }
+
+            if ui
+                .add_enabled(!text.is_empty(), egui::Button::new("Copy"))
+                .clicked()
+            {
+                let (s, e) = if has_sel {
+                    (sel_start, sel_end)
+                } else {
+                    (0, char_len)
+                };
+                let bs = char_to_byte(text, s);
+                let be = char_to_byte(text, e);
+                let snippet = text[bs..be].to_string();
+                let _ = crate::dnd::set_clipboard_text(&snippet);
+                ctx.copy_text(snippet);
+                resp.request_focus();
+                ui.close_menu();
+            }
+        }
+
+        let clip = crate::dnd::get_clipboard_text().filter(|s| !s.is_empty());
+        if ui
+            .add_enabled(clip.is_some(), egui::Button::new("Paste"))
+            .clicked()
+        {
+            if let Some(paste_str) = clip {
+                let clean = paste_str.replace('\r', "");
+                let bs = char_to_byte(text, sel_start);
+                let be = char_to_byte(text, sel_end);
+                text.replace_range(bs..be, &clean);
+                let next_c = sel_start + clean.chars().count();
+                if let Some(mut st) = egui::TextEdit::load_state(&ctx, id) {
+                    st.cursor
+                        .set_char_range(Some(egui::text::CCursorRange::one(
+                            egui::text::CCursor::new(next_c),
+                        )));
+                    st.store(&ctx, id);
+                }
+                resp.request_focus();
+                changed = true;
+            }
+            ui.close_menu();
+        }
+
+        ui.separator();
+
+        if ui
+            .add_enabled(!text.is_empty(), egui::Button::new("Select All"))
+            .clicked()
+        {
+            if let Some(mut st) = egui::TextEdit::load_state(&ctx, id) {
+                st.cursor
+                    .set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(0),
+                        egui::text::CCursor::new(char_len),
+                    )));
+                st.store(&ctx, id);
+            }
+            resp.request_focus();
+            ui.close_menu();
+        }
+
+        if ui
+            .add_enabled(!text.is_empty(), egui::Button::new("Clear"))
+            .clicked()
+        {
+            text.clear();
+            if let Some(mut st) = egui::TextEdit::load_state(&ctx, id) {
+                st.cursor
+                    .set_char_range(Some(egui::text::CCursorRange::one(
+                        egui::text::CCursor::new(0),
+                    )));
+                st.store(&ctx, id);
+            }
+            resp.request_focus();
+            changed = true;
+            ui.close_menu();
+        }
+    });
+
+    changed
 }
 
 /// Exact OpenExplorer rubber-band marquee selection rectangle (`STYLE.md` Section 7:

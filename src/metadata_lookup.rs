@@ -294,6 +294,89 @@ pub fn parse_deezer_response(json_str: &str) -> Vec<OnlineTrackMatch> {
     out
 }
 
+/// Normalizes Genius API text: strips zero-width invisible characters (`\u{200B}`..`\u{FEFF}`)
+/// and turns NBSP (`\u{00A0}`) into regular spaces.
+pub fn clean_genius_text(raw: &str) -> String {
+    let normalized: String = raw
+        .chars()
+        .filter(|&c| !matches!(c, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}'))
+        .map(|c| if c == '\u{00A0}' { ' ' } else { c })
+        .collect();
+    normalized.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Strips Genius artist disambiguation tags such as `(Rap)`, `(Rapper)`, `(Producer)`,
+/// `(Singer)`, `(Band)`, `(US)`, `(UK)`, etc. — both trailing and inside multi-artist credits.
+pub fn clean_genius_artist(raw: &str) -> String {
+    const GENIUS_DISAMBIGUATIONS: &[&str] = &[
+        "rap",
+        "rapper",
+        "hip-hop",
+        "hip hop",
+        "trap",
+        "pop",
+        "rock",
+        "metal",
+        "electronic",
+        "edm",
+        "indie",
+        "r&b",
+        "rnb",
+        "soul",
+        "jazz",
+        "folk",
+        "country",
+        "punk",
+        "singer",
+        "producer",
+        "band",
+        "group",
+        "duo",
+        "dj",
+        "musician",
+        "artist",
+        "composer",
+        "vocalist",
+        "us",
+        "uk",
+        "ca",
+        "au",
+        "jp",
+        "kr",
+        "fr",
+        "de",
+        "se",
+        "ru",
+        "br",
+        "it",
+        "es",
+        "mx",
+        "nl",
+        "pl",
+    ];
+    let s = clean_genius_text(raw);
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s.as_str();
+    while let Some(open) = rest.find('(') {
+        if let Some(rel_close) = rest[open + 1..].find(')') {
+            let inside = rest[open + 1..open + 1 + rel_close].trim();
+            let inside_lc = inside.to_ascii_lowercase();
+            let is_disambig = GENIUS_DISAMBIGUATIONS
+                .iter()
+                .any(|&tag| tag == inside_lc);
+            if is_disambig {
+                out.push_str(&rest[..open]);
+                rest = &rest[open + 1 + rel_close + 1..];
+                continue;
+            }
+        }
+        out.push_str(&rest[..open + 1]);
+        rest = &rest[open + 1..];
+    }
+    out.push_str(rest);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub fn parse_genius_response(json_str: &str) -> Vec<OnlineTrackMatch> {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) else {
         return Vec::new();
@@ -310,20 +393,16 @@ pub fn parse_genius_response(json_str: &str) -> Vec<OnlineTrackMatch> {
         let Some(res) = hit.get("result") else {
             continue;
         };
-        let title = res
-            .get("title")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let artist = res
-            .get("primary_artist")
-            .and_then(|a| a.get("name"))
-            .and_then(|v| v.as_str())
-            .or_else(|| res.get("artist_names").and_then(|v| v.as_str()))
-            .unwrap_or("")
-            .trim()
-            .to_string();
+        let title = clean_genius_text(
+            res.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+        );
+        let artist = clean_genius_artist(
+            res.get("primary_artist")
+                .and_then(|a| a.get("name"))
+                .and_then(|v| v.as_str())
+                .or_else(|| res.get("artist_names").and_then(|v| v.as_str()))
+                .unwrap_or(""),
+        );
         if title.is_empty() && artist.is_empty() {
             continue;
         }
@@ -375,7 +454,7 @@ pub fn parse_genius_song_album(json_str: &str) -> Option<String> {
         .and_then(|s| s.get("album"))
         .and_then(|a| a.get("name"))
         .and_then(|n| n.as_str())
-        .map(|s| s.trim().to_string())
+        .map(clean_genius_text)
         .filter(|s| !s.is_empty())
 }
 
@@ -814,6 +893,16 @@ mod tests {
             parse_genius_song_album(song_json).as_deref(),
             Some("Playboi Carti")
         );
+
+        // Genius artist disambiguation tags like (Rap), (Producer), (US) + zero-width spaces stripped
+        assert_eq!(clean_genius_artist("Spira Me (Rap)"), "Spira Me");
+        assert_eq!(clean_genius_artist("Bladee (Rap)\u{200B}"), "Bladee");
+        assert_eq!(
+            clean_genius_artist("Spira Me (Rap) & with3r (Producer)"),
+            "Spira Me & with3r"
+        );
+        assert_eq!(clean_genius_artist("Muse (Band)"), "Muse");
+        assert_eq!(clean_genius_artist("(Sandy) Alex G"), "(Sandy) Alex G");
     }
 
     #[test]

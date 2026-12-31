@@ -2984,7 +2984,7 @@ impl OpenSoundApp {
                 ui.add_space(8.0);
 
                 // macOS Tahoe 2-Tab Segmented Liquid Glass Switcher: `Music` | `Convert`
-                let seg_w = (ui.available_width() - 4.0).max(120.0);
+                let seg_w = (ui.available_width() - 4.0).max(64.0);
                 let active_tab_idx = match self.active_tab {
                     MainTab::Music => 0,
                     MainTab::Convert => 1,
@@ -3741,6 +3741,7 @@ impl OpenSoundApp {
                 .desired_width(edit_r.width())
                 .show(&mut child);
             let eresp = output.response;
+            theme::attach_text_edit_context_menu(&eresp, &mut self.address_edit_text, false);
             if self.address_focus_req {
                 eresp.request_focus();
                 let char_len = self.address_edit_text.chars().count();
@@ -4219,7 +4220,8 @@ impl OpenSoundApp {
                 }
             };
 
-        // Grouped Apple Liquid Glass Mode Capsule (`[ Auto | Loop | Shuffle ]`, plus opt-in `A-B` / `Mono`)
+        // Grouped Apple Liquid Glass Mode Capsule (`[ Loop  Shuffle ]`, plus opt-in `A-B` / `Mono`;
+        // Auto-Advance stays enabled by default & configurable in Preferences → Playback!)
         let paint_mode_pills = |ui: &mut Ui, app: &mut Self| {
             let show_ab = app.cfg.show_ab_loop_button;
             let show_mono = app.cfg.show_mono_button;
@@ -4230,17 +4232,10 @@ impl OpenSoundApp {
                 _ => "A-B",
             };
             let mut segs: Vec<(&str, f32, bool, &str, u8)> = vec![
-                (
-                    "Auto",
-                    44.0,
-                    app.cfg.auto_advance,
-                    "Auto-Advance to Next Track (works on hidden workspaces / tray)",
-                    0,
-                ),
-                ("Loop", 44.0, app.cfg.loop_track, "Loop Current Track", 1),
+                ("Loop", 46.0, app.cfg.loop_track, "Loop Current Track", 1),
                 (
                     "Shuffle",
-                    54.0,
+                    56.0,
                     app.cfg.shuffle,
                     "Shuffle Queue (non-repeating across playlist, tray & media keys)",
                     4,
@@ -4260,7 +4255,7 @@ impl OpenSoundApp {
             }
             let pill_h = 30.0f32;
             let sum_w: f32 = segs.iter().map(|s| s.1).sum();
-            let pill_w = sum_w + (segs.len().saturating_sub(1)) as f32 * 5.0 + 10.0;
+            let pill_w = sum_w + (segs.len().saturating_sub(1)) as f32 * 4.0 + 10.0;
             let (pr, _) = ui.allocate_exact_size(Vec2::new(pill_w, pill_h), egui::Sense::hover());
             theme::paint_liquid_glass_panel(
                 ui.painter(),
@@ -4275,16 +4270,9 @@ impl OpenSoundApp {
                     .max_rect(pr.shrink2(Vec2::new(5.0, 3.0)))
                     .layout(Layout::left_to_right(Align::Center)),
             );
-            g.spacing_mut().item_spacing.x = 5.0;
+            g.spacing_mut().item_spacing.x = 4.0;
 
-            for (idx, (lbl, seg_w, active, tip, code)) in segs.iter().enumerate() {
-                if idx > 0 {
-                    let sep_x = g.cursor().left() - 2.5;
-                    g.painter().line_segment(
-                        [Pos2::new(sep_x, pr.top() + 8.0), Pos2::new(sep_x, pr.bottom() - 8.0)],
-                        Stroke::new(1.0, sep_col),
-                    );
-                }
+            for (_idx, (lbl, seg_w, active, tip, code)) in segs.iter().enumerate() {
                 let (sr, resp) =
                     g.allocate_exact_size(Vec2::new(*seg_w, 24.0), egui::Sense::click());
                 if resp.hovered() {
@@ -4471,6 +4459,7 @@ impl OpenSoundApp {
                 .hint_text(RichText::new("Filter…").size(11.5).color(t.secondary))
                 .show(&mut fchild);
             let resp = output.response;
+            theme::attach_text_edit_context_menu(&resp, &mut app.filter_text, false);
             match app.focus_filter_req {
                 FilterFocusReq::None => {}
                 FilterFocusReq::SelectAll => {
@@ -7124,6 +7113,7 @@ impl OpenSoundApp {
                                 .hint_text(RichText::new("Filter…").size(11.5).color(t.secondary))
                                 .show(&mut fchild);
                             let resp = output.response;
+                            theme::attach_text_edit_context_menu(&resp, &mut self.filter_text, false);
                             match self.focus_filter_req {
                                 FilterFocusReq::None => {}
                                 FilterFocusReq::SelectAll => {
