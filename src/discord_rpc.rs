@@ -25,6 +25,7 @@ pub struct RpcConfig {
     pub client_id: String,
     pub show_when_paused: bool,
     pub fetch_cover_art: bool,
+    pub only_tagged_tracks: bool,
 }
 
 impl Default for RpcConfig {
@@ -34,6 +35,7 @@ impl Default for RpcConfig {
             client_id: String::new(),
             show_when_paused: true,
             fetch_cover_art: true,
+            only_tagged_tracks: true,
         }
     }
 }
@@ -44,9 +46,17 @@ pub struct RpcTrackState {
     pub title: String,
     pub artist: String,
     pub album: String,
+    /// True iff the file's embedded metadata tags contain BOTH a non-empty Title and Artist.
+    pub has_proper_tags: bool,
     pub playing: bool,
     pub position_secs: f64,
     pub duration_secs: f64,
+}
+
+/// Returns `true` iff a track has proper embedded metadata tags (both Title and Artist non-empty).
+#[inline]
+pub fn has_proper_tags(title: &str, artist: &str) -> bool {
+    !title.trim().is_empty() && !artist.trim().is_empty()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,7 +150,8 @@ pub fn build_clear_activity_payload(pid: u32, nonce: u64) -> String {
 }
 
 /// Builds a Discord `SET_ACTIVITY` JSON payload (`type: 2` Listening + Unix-second timestamps
-/// while playing, omitted while paused). Returns `None` when presence should be cleared.
+/// while playing, omitted while paused). Returns `None` when presence should be cleared
+/// (including when `only_tagged_tracks` is true and the file lacks proper Title + Artist tags).
 pub fn build_set_activity_payload(
     pid: u32,
     nonce: u64,
@@ -148,8 +159,12 @@ pub fn build_set_activity_payload(
     track: &RpcTrackState,
     cover_url: Option<&str>,
     show_when_paused: bool,
+    only_tagged_tracks: bool,
 ) -> Option<String> {
     let path = track.path.as_ref()?;
+    if only_tagged_tracks && !track.has_proper_tags {
+        return None;
+    }
     if !track.playing && !show_when_paused {
         return None;
     }
@@ -573,6 +588,7 @@ impl DiscordRpcController {
 
             let changed = !same_path
                 || st.track.playing != track.playing
+                || st.track.has_proper_tags != track.has_proper_tags
                 || st.track.title != track.title
                 || st.track.artist != track.artist
                 || st.track.album != track.album
@@ -862,8 +878,10 @@ fn rpc_worker_loop(shared: Arc<(Mutex<SharedState>, Condvar)>) {
             }
         }
 
-        // 6. Kick off async cover art lookup if enabled & not cached yet
-        if cfg.fetch_cover_art && track.path.is_some() && cached_cover.is_none() {
+        // 6. Kick off async cover art lookup if enabled, eligible, & not cached yet
+        let eligible_for_rpc =
+            track.path.is_some() && (!cfg.only_tagged_tracks || track.has_proper_tags);
+        if cfg.fetch_cover_art && eligible_for_rpc && cached_cover.is_none() {
             spawn_cover_lookup_if_needed(&shared, &track);
         }
 
@@ -893,6 +911,7 @@ fn rpc_worker_loop(shared: Arc<(Mutex<SharedState>, Condvar)>) {
                     None
                 },
                 cfg.show_when_paused,
+                cfg.only_tagged_tracks,
             );
             let wire_payload = maybe_payload
                 .unwrap_or_else(|| build_clear_activity_payload(pid, nonce));
@@ -953,6 +972,7 @@ mod tests {
             title: "Midnight Groove".to_string(),
             artist: "Nyan".to_string(),
             album: "Night Tape".to_string(),
+            has_proper_tags: true,
             playing: true,
             position_secs: 45.2,
             duration_secs: 200.0,
@@ -964,6 +984,7 @@ mod tests {
             now_s,
             &track,
             Some("https://is1-ssl.mzstatic.com/image/thumb/cover/1000x1000bb.jpg"),
+            true,
             true,
         )
         .expect("playing track should produce SET_ACTIVITY");
@@ -992,12 +1013,13 @@ mod tests {
             title: "X".to_string(), // 1-char title should be padded to >= 2 chars for Discord
             artist: "Producer".to_string(),
             album: String::new(),
+            has_proper_tags: true,
             playing: false,
             position_secs: 12.0,
             duration_secs: 120.0,
         };
         // When show_when_paused = true: omits timestamps, prefixes Paused, pads 1-char title
-        let json_str = build_set_activity_payload(99, 2, 1_750_000_000, &track, None, true)
+        let json_str = build_set_activity_payload(99, 2, 1_750_000_000, &track, None, true, true)
             .expect("paused track should build activity when show_when_paused=true");
         let v: serde_json::Value = serde_json::from_str(&json_str).unwrap();
         let act = &v["args"]["activity"];
@@ -1007,7 +1029,36 @@ mod tests {
         assert!(act.get("assets").is_none());
 
         // When show_when_paused = false: returns None so caller clears presence
-        assert!(build_set_activity_payload(99, 3, 1_750_000_000, &track, None, false).is_none());
+        assert!(
+            build_set_activity_payload(99, 3, 1_750_000_000, &track, None, false, true).is_none()
+        );
+    }
+
+    #[test]
+    fn untagged_files_are_hidden_when_only_tagged_tracks_is_enabled() {
+        assert!(has_proper_tags("Midnight", "Nyan"));
+        assert!(!has_proper_tags("Midnight", ""));
+        assert!(!has_proper_tags("", "Nyan"));
+        assert!(!has_proper_tags("   ", "  "));
+
+        let beat = RpcTrackState {
+            path: Some(PathBuf::from("C:\\Beats\\(BEAT) ACE.mp3")),
+            title: "(BEAT) ACE".to_string(),
+            artist: String::new(),
+            album: String::new(),
+            has_proper_tags: false,
+            playing: true,
+            position_secs: 10.0,
+            duration_secs: 90.0,
+        };
+        // Default: untagged beats / random files must NOT appear on Discord
+        assert!(
+            build_set_activity_payload(123, 1, 1_750_000_000, &beat, None, true, true).is_none()
+        );
+        // When user explicitly disables only_tagged_tracks, untagged files can still show
+        assert!(
+            build_set_activity_payload(123, 2, 1_750_000_000, &beat, None, true, false).is_some()
+        );
     }
 
     #[test]

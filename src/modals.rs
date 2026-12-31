@@ -2774,6 +2774,16 @@ pub fn render_active_modal(
                                         ui.add_space(150.0);
                                         if ui
                                             .checkbox(
+                                                &mut cfg.discord_only_tagged_tracks,
+                                                "Only tagged songs",
+                                            )
+                                            .changed()
+                                        {
+                                            cfg_dirty = true;
+                                        }
+                                        ui.add_space(8.0);
+                                        if ui
+                                            .checkbox(
                                                 &mut cfg.discord_show_when_paused,
                                                 "Show when paused",
                                             )
@@ -2781,7 +2791,10 @@ pub fn render_active_modal(
                                         {
                                             cfg_dirty = true;
                                         }
-                                        ui.add_space(10.0);
+                                    });
+                                    ui.add_space(2.0);
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(150.0);
                                         if ui
                                             .checkbox(
                                                 &mut cfg.discord_fetch_cover_art,

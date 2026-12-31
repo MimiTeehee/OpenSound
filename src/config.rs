@@ -346,6 +346,7 @@ pub struct AppConfig {
     pub discord_client_id: String,
     pub discord_show_when_paused: bool,
     pub discord_fetch_cover_art: bool,
+    pub discord_only_tagged_tracks: bool,
     pub downloader: DownloaderConfig,
 }
 
@@ -406,6 +407,7 @@ impl Default for AppConfig {
             discord_client_id: String::new(),
             discord_show_when_paused: true,
             discord_fetch_cover_art: true,
+            discord_only_tagged_tracks: true,
             downloader: DownloaderConfig::default(),
         }
     }
@@ -548,6 +550,7 @@ mod tests {
         assert!(cfg.discord_rpc_enabled);
         assert!(cfg.discord_show_when_paused);
         assert!(cfg.discord_fetch_cover_art);
+        assert!(cfg.discord_only_tagged_tracks);
         assert!(cfg.discord_client_id.is_empty());
     }
 
