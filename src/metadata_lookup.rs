@@ -26,9 +26,41 @@ impl LookupSource {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LookupProvider {
+    Genius,
+    All,
+    ITunes,
+    Deezer,
+}
+
+impl LookupProvider {
+    pub const ALL: &'static [Self] = &[Self::Genius, Self::All, Self::ITunes, Self::Deezer];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Genius => "Genius",
+            Self::All => "All",
+            Self::ITunes => "iTunes",
+            Self::Deezer => "Deezer",
+        }
+    }
+
+    /// Defaults to **Genius** automatically as soon as the user has configured a Genius API token,
+    /// otherwise defaults to **All** (iTunes + Deezer).
+    pub fn default_for_token(genius_token: &str) -> Self {
+        if !genius_token.trim().is_empty() {
+            Self::Genius
+        } else {
+            Self::All
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct OnlineTrackMatch {
     pub source: LookupSource,
+    pub song_id: Option<u64>,
     pub title: String,
     pub artist: String,
     pub album: String,
@@ -74,6 +106,10 @@ pub fn build_genius_search_url(query: &str) -> String {
         "https://api.genius.com/search?q={}",
         percent_encode(query.trim())
     )
+}
+
+pub fn build_genius_song_url(song_id: u64) -> String {
+    format!("https://api.genius.com/songs/{song_id}")
 }
 
 /// Generates a clean default online lookup query from existing tags or filename stem.
@@ -180,6 +216,7 @@ pub fn parse_itunes_response(json_str: &str) -> Vec<OnlineTrackMatch> {
 
         out.push(OnlineTrackMatch {
             source: LookupSource::ITunes,
+            song_id: None,
             title,
             artist,
             album,
@@ -242,6 +279,7 @@ pub fn parse_deezer_response(json_str: &str) -> Vec<OnlineTrackMatch> {
 
         out.push(OnlineTrackMatch {
             source: LookupSource::Deezer,
+            song_id: None,
             title,
             artist,
             album,
@@ -311,8 +349,10 @@ pub fn parse_genius_response(json_str: &str) -> Vec<OnlineTrackMatch> {
             .and_then(|v| v.as_str())
             .map(str::to_string);
 
+        let song_id = res.get("id").and_then(|v| v.as_u64());
         out.push(OnlineTrackMatch {
             source: LookupSource::Genius,
+            song_id,
             title,
             artist,
             album: String::new(),
@@ -325,6 +365,30 @@ pub fn parse_genius_response(json_str: &str) -> Vec<OnlineTrackMatch> {
         });
     }
     out
+}
+
+/// Extracts `response.song.album.name` from a Genius `/songs/{id}` JSON response.
+pub fn parse_genius_song_album(json_str: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(json_str).ok()?;
+    val.get("response")
+        .and_then(|r| r.get("song"))
+        .and_then(|s| s.get("album"))
+        .and_then(|a| a.get("name"))
+        .and_then(|n| n.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Fetches the album name for a Genius song ID using the configured Genius Bearer token.
+pub fn fetch_genius_song_album(song_id: u64, genius_token: &str) -> Option<String> {
+    let tok = genius_token.trim();
+    if tok.is_empty() {
+        return None;
+    }
+    let url = build_genius_song_url(song_id);
+    let bytes = winhttp_get_bytes(&url, Some(tok)).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    parse_genius_song_album(&text)
 }
 
 fn extract_four_digit_year(s: &str) -> Option<String> {
@@ -433,29 +497,47 @@ pub fn winhttp_get_bytes(url: &str, bearer_token: Option<&str>) -> Result<Vec<u8
         .is_ok();
 
         let res = if send_ok && WinHttpReceiveResponse(req, std::ptr::null_mut()).is_ok() {
-            let mut out = Vec::new();
-            let mut buf = [0u8; 8192];
-            // Cap response at 12 MB for safety (high-res cover art or JSON)
-            const MAX_BYTES: usize = 12 * 1024 * 1024;
-            loop {
-                let mut avail = 0u32;
-                if WinHttpQueryDataAvailable(req, &mut avail).is_err() || avail == 0 {
-                    break;
+            let mut status_code: u32 = 0;
+            let mut status_len = std::mem::size_of::<u32>() as u32;
+            let _ = WinHttpQueryHeaders(
+                req,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some(&mut status_code as *mut u32 as *mut c_void),
+                &mut status_len,
+                std::ptr::null_mut(),
+            );
+            if status_code == 401 || status_code == 403 {
+                Err(format!(
+                    "HTTP {status_code} — check your Genius API token in Preferences"
+                ))
+            } else if status_code >= 400 {
+                Err(format!("Online lookup returned HTTP {status_code}"))
+            } else {
+                let mut out = Vec::new();
+                let mut buf = [0u8; 8192];
+                // Cap response at 12 MB for safety (high-res cover art or JSON)
+                const MAX_BYTES: usize = 12 * 1024 * 1024;
+                loop {
+                    let mut avail = 0u32;
+                    if WinHttpQueryDataAvailable(req, &mut avail).is_err() || avail == 0 {
+                        break;
+                    }
+                    let to_read = (avail as usize).min(buf.len()) as u32;
+                    let mut read_n = 0u32;
+                    if WinHttpReadData(req, buf.as_mut_ptr() as *mut c_void, to_read, &mut read_n)
+                        .is_err()
+                        || read_n == 0
+                    {
+                        break;
+                    }
+                    if out.len() + read_n as usize > MAX_BYTES {
+                        break;
+                    }
+                    out.extend_from_slice(&buf[..read_n as usize]);
                 }
-                let to_read = (avail as usize).min(buf.len()) as u32;
-                let mut read_n = 0u32;
-                if WinHttpReadData(req, buf.as_mut_ptr() as *mut c_void, to_read, &mut read_n)
-                    .is_err()
-                    || read_n == 0
-                {
-                    break;
-                }
-                if out.len() + read_n as usize > MAX_BYTES {
-                    break;
-                }
-                out.extend_from_slice(&buf[..read_n as usize]);
+                Ok(out)
             }
-            Ok(out)
         } else {
             Err("Online lookup network request failed".to_string())
         };
@@ -480,75 +562,111 @@ pub fn download_image_bytes(url: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Queries Genius (if token provided), iTunes, and Deezer in parallel and fetches small
-/// preview thumbnails for the top matches.
-pub fn search_all_sources(query: &str, genius_token: &str) -> Result<Vec<OnlineTrackMatch>, String> {
+/// Queries the selected provider (`Genius`, `All`, `ITunes`, or `Deezer`) and fetches small
+/// preview thumbnails for the top matches in parallel.
+///
+/// When `provider == LookupProvider::All` and a Genius token is present, Genius matches are
+/// ranked first ahead of iTunes and Deezer.
+pub fn search_with_provider(
+    query: &str,
+    provider: LookupProvider,
+    genius_token: &str,
+) -> Result<Vec<OnlineTrackMatch>, String> {
     let q = query.trim().to_string();
     if q.is_empty() {
         return Err("Enter a song or artist to search.".to_string());
     }
-
-    let q_it = q.clone();
-    let h_itunes = thread::spawn(move || {
-        let url = build_itunes_search_url(&q_it);
-        winhttp_get_bytes(&url, None)
-            .ok()
-            .and_then(|b| String::from_utf8(b).ok())
-            .map(|s| parse_itunes_response(&s))
-            .unwrap_or_default()
-    });
-
-    let q_dz = q.clone();
-    let h_deezer = thread::spawn(move || {
-        let url = build_deezer_search_url(&q_dz);
-        winhttp_get_bytes(&url, None)
-            .ok()
-            .and_then(|b| String::from_utf8(b).ok())
-            .map(|s| parse_deezer_response(&s))
-            .unwrap_or_default()
-    });
-
     let tok = genius_token.trim().to_string();
-    let h_genius = if !tok.is_empty() {
-        let q_gn = q.clone();
-        Some(thread::spawn(move || {
-            let url = build_genius_search_url(&q_gn);
-            winhttp_get_bytes(&url, Some(&tok))
-                .ok()
-                .and_then(|b| String::from_utf8(b).ok())
-                .map(|s| parse_genius_response(&s))
-                .unwrap_or_default()
-        }))
-    } else {
-        None
+
+    let mut combined: Vec<OnlineTrackMatch> = match provider {
+        LookupProvider::Genius => {
+            if tok.is_empty() {
+                return Err("Add a Genius API token in Preferences → Integrations first.".to_string());
+            }
+            let url = build_genius_search_url(&q);
+            let bytes = winhttp_get_bytes(&url, Some(&tok))?;
+            let text = String::from_utf8(bytes)
+                .map_err(|_| "Invalid UTF-8 in Genius response".to_string())?;
+            parse_genius_response(&text)
+        }
+        LookupProvider::ITunes => {
+            let url = build_itunes_search_url(&q);
+            let bytes = winhttp_get_bytes(&url, None)?;
+            let text = String::from_utf8(bytes)
+                .map_err(|_| "Invalid UTF-8 in iTunes response".to_string())?;
+            parse_itunes_response(&text)
+        }
+        LookupProvider::Deezer => {
+            let url = build_deezer_search_url(&q);
+            let bytes = winhttp_get_bytes(&url, None)?;
+            let text = String::from_utf8(bytes)
+                .map_err(|_| "Invalid UTF-8 in Deezer response".to_string())?;
+            parse_deezer_response(&text)
+        }
+        LookupProvider::All => {
+            let q_it = q.clone();
+            let h_itunes = thread::spawn(move || {
+                let url = build_itunes_search_url(&q_it);
+                winhttp_get_bytes(&url, None)
+                    .ok()
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .map(|s| parse_itunes_response(&s))
+                    .unwrap_or_default()
+            });
+
+            let q_dz = q.clone();
+            let h_deezer = thread::spawn(move || {
+                let url = build_deezer_search_url(&q_dz);
+                winhttp_get_bytes(&url, None)
+                    .ok()
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .map(|s| parse_deezer_response(&s))
+                    .unwrap_or_default()
+            });
+
+            let h_genius = if !tok.is_empty() {
+                let q_gn = q.clone();
+                let tok_gn = tok.clone();
+                Some(thread::spawn(move || {
+                    let url = build_genius_search_url(&q_gn);
+                    winhttp_get_bytes(&url, Some(&tok_gn))
+                        .ok()
+                        .and_then(|b| String::from_utf8(b).ok())
+                        .map(|s| parse_genius_response(&s))
+                        .unwrap_or_default()
+                }))
+            } else {
+                None
+            };
+
+            let genius_res = h_genius
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            let itunes_res = h_itunes.join().unwrap_or_default();
+            let deezer_res = h_deezer.join().unwrap_or_default();
+
+            let mut out = Vec::new();
+            // Prioritize Genius matches first whenever a Genius API token is active
+            for m in genius_res.into_iter().take(6) {
+                out.push(m);
+            }
+            let max_len = itunes_res.len().max(deezer_res.len());
+            for i in 0..max_len {
+                if i < itunes_res.len() {
+                    out.push(itunes_res[i].clone());
+                }
+                if i < deezer_res.len() {
+                    out.push(deezer_res[i].clone());
+                }
+                if out.len() >= 12 {
+                    break;
+                }
+            }
+            out
+        }
     };
 
-    let mut genius_res = h_genius
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let mut itunes_res = h_itunes.join().unwrap_or_default();
-    let mut deezer_res = h_deezer.join().unwrap_or_default();
-
-    // Interleave results across available providers so users see Genius, iTunes, and Deezer cleanly
-    let mut combined = Vec::new();
-    let max_len = genius_res.len().max(itunes_res.len()).max(deezer_res.len());
-    for i in 0..max_len {
-        if i < genius_res.len() {
-            combined.push(genius_res[i].clone());
-        }
-        if i < itunes_res.len() {
-            combined.push(itunes_res[i].clone());
-        }
-        if i < deezer_res.len() {
-            combined.push(deezer_res[i].clone());
-        }
-        if combined.len() >= 12 {
-            break;
-        }
-    }
-    genius_res.clear();
-    itunes_res.clear();
-    deezer_res.clear();
+    combined.truncate(12);
 
     // Fetch small thumbnails for up to 10 results in parallel
     let thumb_handles: Vec<_> = combined
@@ -572,6 +690,12 @@ pub fn search_all_sources(query: &str, genius_token: &str) -> Result<Vec<OnlineT
     }
 
     Ok(combined)
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub fn search_all_sources(query: &str, genius_token: &str) -> Result<Vec<OnlineTrackMatch>, String> {
+    search_with_provider(query, LookupProvider::All, genius_token)
 }
 
 #[cfg(test)]
@@ -650,6 +774,7 @@ mod tests {
             "response": {
                 "hits": [{
                     "result": {
+                        "id": 3047141,
                         "title": "Location",
                         "primary_artist": { "name": "Playboi Carti" },
                         "release_date_for_display": "April 14, 2017",
@@ -662,12 +787,32 @@ mod tests {
         let matches = parse_genius_response(sample);
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].source, LookupSource::Genius);
+        assert_eq!(matches[0].song_id, Some(3047141));
         assert_eq!(matches[0].title, "Location");
         assert_eq!(matches[0].artist, "Playboi Carti");
         assert_eq!(matches[0].year, "2017");
         assert_eq!(
             matches[0].cover_url.as_deref(),
             Some("https://images.genius.com/cover.1000x1000x1.png")
+        );
+    }
+
+    #[test]
+    fn genius_defaults_when_token_configured_and_parses_song_album() {
+        assert_eq!(LookupProvider::default_for_token(""), LookupProvider::All);
+        assert_eq!(LookupProvider::default_for_token("   "), LookupProvider::All);
+        assert_eq!(
+            LookupProvider::default_for_token("abc123token"),
+            LookupProvider::Genius
+        );
+        assert_eq!(
+            build_genius_song_url(3047141),
+            "https://api.genius.com/songs/3047141"
+        );
+        let song_json = r#"{"response":{"song":{"album":{"name":"Playboi Carti"}}}}"#;
+        assert_eq!(
+            parse_genius_song_album(song_json).as_deref(),
+            Some("Playboi Carti")
         );
     }
 

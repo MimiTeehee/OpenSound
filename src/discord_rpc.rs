@@ -30,6 +30,7 @@ pub struct RpcConfig {
     pub show_when_paused: bool,
     pub fetch_cover_art: bool,
     pub only_tagged_tracks: bool,
+    pub genius_api_token: String,
 }
 
 impl Default for RpcConfig {
@@ -40,6 +41,7 @@ impl Default for RpcConfig {
             show_when_paused: true,
             fetch_cover_art: true,
             only_tagged_tracks: true,
+            genius_api_token: String::new(),
         }
     }
 }
@@ -648,7 +650,7 @@ fn spawn_cover_lookup_if_needed(
     };
 
     let (lock, _) = &**shared;
-    {
+    let genius_token = {
         let Ok(mut st) = lock.lock() else {
             return;
         };
@@ -659,7 +661,8 @@ fn spawn_cover_lookup_if_needed(
             return;
         }
         st.cover_in_flight = Some(key.clone());
-    }
+        st.cfg.genius_api_token.trim().to_string()
+    };
 
     let tags = TrackTags {
         title: track.title.clone(),
@@ -688,26 +691,41 @@ fn spawn_cover_lookup_if_needed(
                 })
             };
             let cover_url = if query.trim().len() >= 2 {
-                // Lightweight JSON-only iTunes lookup (no thumbnail downloads needed for Discord URL!)
-                let itunes = metadata_lookup::winhttp_get_bytes(
-                    &metadata_lookup::build_itunes_search_url(&query),
-                    None,
-                )
-                .ok()
-                .and_then(|b| String::from_utf8(b).ok())
-                .map(|s| metadata_lookup::parse_itunes_response(&s))
-                .and_then(pick_cover);
-
-                itunes.or_else(|| {
+                // Prioritize Genius by default whenever the user has saved a Genius API token
+                let genius = if !genius_token.is_empty() {
                     metadata_lookup::winhttp_get_bytes(
-                        &metadata_lookup::build_deezer_search_url(&query),
-                        None,
+                        &metadata_lookup::build_genius_search_url(&query),
+                        Some(&genius_token),
                     )
                     .ok()
                     .and_then(|b| String::from_utf8(b).ok())
-                    .map(|s| metadata_lookup::parse_deezer_response(&s))
+                    .map(|s| metadata_lookup::parse_genius_response(&s))
                     .and_then(pick_cover)
-                })
+                } else {
+                    None
+                };
+
+                genius
+                    .or_else(|| {
+                        metadata_lookup::winhttp_get_bytes(
+                            &metadata_lookup::build_itunes_search_url(&query),
+                            None,
+                        )
+                        .ok()
+                        .and_then(|b| String::from_utf8(b).ok())
+                        .map(|s| metadata_lookup::parse_itunes_response(&s))
+                        .and_then(pick_cover)
+                    })
+                    .or_else(|| {
+                        metadata_lookup::winhttp_get_bytes(
+                            &metadata_lookup::build_deezer_search_url(&query),
+                            None,
+                        )
+                        .ok()
+                        .and_then(|b| String::from_utf8(b).ok())
+                        .map(|s| metadata_lookup::parse_deezer_response(&s))
+                        .and_then(pick_cover)
+                    })
             } else {
                 None
             };

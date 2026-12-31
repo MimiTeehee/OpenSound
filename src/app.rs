@@ -367,6 +367,7 @@ impl OpenSoundApp {
             show_when_paused: cfg.discord_show_when_paused,
             fetch_cover_art: cfg.discord_fetch_cover_art,
             only_tagged_tracks: cfg.discord_only_tagged_tracks,
+            genius_api_token: cfg.genius_api_token.clone(),
         });
 
         let mut app = Self {
@@ -1350,7 +1351,11 @@ impl OpenSoundApp {
             self.notify("Select one or more tracks to edit tags.", false);
             return;
         }
-        self.modal = ActiveModal::TagEditor(TagEditorState::open(&items, ctx));
+        self.modal = ActiveModal::TagEditor(TagEditorState::open(
+            &items,
+            &self.cfg.genius_api_token,
+            ctx,
+        ));
     }
 
     fn open_bulk_rename(&mut self) {
@@ -2749,6 +2754,7 @@ impl eframe::App for OpenSoundApp {
                         show_when_paused: self.cfg.discord_show_when_paused,
                         fetch_cover_art: self.cfg.discord_fetch_cover_art,
                         only_tagged_tracks: self.cfg.discord_only_tagged_tracks,
+                        genius_api_token: self.cfg.genius_api_token.clone(),
                     });
                     self.detected_open_explorer =
                         find_open_explorer_exe(&self.cfg.open_explorer_path);

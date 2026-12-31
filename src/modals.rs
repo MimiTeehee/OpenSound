@@ -19,7 +19,7 @@ use crate::downloader::{
     ToolStatus,
 };
 use crate::liquid_glass_gl::GlassDrawParams;
-use crate::metadata_lookup::{self, LookupSource, OnlineTrackMatch};
+use crate::metadata_lookup::{self, LookupProvider, LookupSource, OnlineTrackMatch};
 use crate::rename::{self, BulkRenameSpec, NumberingMode, RenameCaseMode, RenamePreviewItem};
 use crate::sf_svg::SfSymbol;
 use crate::tags::{self, TagPatch, TrackTags};
@@ -55,6 +55,7 @@ struct AsyncLookupState {
     cover_downloading: bool,
     downloaded_cover: Option<Vec<u8>>,
     cover_error: Option<String>,
+    enriched_album: Option<String>,
 }
 
 #[derive(Default)]
@@ -85,8 +86,9 @@ pub struct TagEditorState {
     pub cover_changed: bool,
     pub error: Option<String>,
 
-    // Online Lookup (Genius / iTunes / Deezer)
+    // Online Lookup (defaults to Genius automatically when a Genius API token is configured)
     pub lookup_query: String,
+    pub lookup_provider: LookupProvider,
     lookup_async: Arc<Mutex<AsyncLookupState>>,
     lookup_results: Vec<OnlineTrackMatch>,
     lookup_thumbs: Vec<Option<TextureHandle>>,
@@ -99,7 +101,7 @@ pub struct TagEditorState {
 }
 
 impl TagEditorState {
-    pub fn open(items: &[(PathBuf, TrackTags)], ctx: &egui::Context) -> Self {
+    pub fn open(items: &[(PathBuf, TrackTags)], genius_token: &str, ctx: &egui::Context) -> Self {
         let paths: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
         let has_wav = paths.iter().any(|p| {
             p.extension()
@@ -163,6 +165,7 @@ impl TagEditorState {
             cover_changed: false,
             error: None,
             lookup_query,
+            lookup_provider: LookupProvider::default_for_token(genius_token),
             lookup_async: Arc::new(Mutex::new(AsyncLookupState::default())),
             lookup_results: Vec::new(),
             lookup_thumbs: Vec::new(),
@@ -220,17 +223,25 @@ impl TagEditorState {
             g.error = None;
         }
         let tok = genius_token.to_string();
+        let provider = self.lookup_provider;
         let ctx = ctx.clone();
         thread::Builder::new()
             .name("opensound-lookup".into())
             .spawn(move || {
-                let res = metadata_lookup::search_all_sources(&q, &tok);
+                let res = metadata_lookup::search_with_provider(&q, provider, &tok);
                 if let Ok(mut g) = state.lock() {
                     g.searching = false;
                     match res {
                         Ok(list) => {
                             if list.is_empty() {
-                                g.error = Some("No matches found on Genius / iTunes / Deezer.".into());
+                                g.error = Some(format!(
+                                    "No matches found on {}.",
+                                    if provider == LookupProvider::All {
+                                        "Genius / iTunes / Deezer"
+                                    } else {
+                                        provider.label()
+                                    }
+                                ));
                             } else {
                                 g.results = list;
                             }
@@ -243,7 +254,7 @@ impl TagEditorState {
             .ok();
     }
 
-    fn apply_match(&mut self, m: &OnlineTrackMatch, ctx: &egui::Context) {
+    fn apply_match(&mut self, m: &OnlineTrackMatch, genius_token: &str, ctx: &egui::Context) {
         if !m.title.is_empty() {
             self.title = m.title.clone();
             self.touched[0] = true;
@@ -296,6 +307,27 @@ impl TagEditorState {
                     ctx.request_repaint();
                 })
                 .ok();
+        }
+        // Enrich Album name from Genius `/songs/{id}` when applying a Genius search match
+        if m.source == LookupSource::Genius && m.album.is_empty() {
+            if let Some(song_id) = m.song_id {
+                let tok = genius_token.trim().to_string();
+                if !tok.is_empty() {
+                    let state = Arc::clone(&self.lookup_async);
+                    let ctx = ctx.clone();
+                    thread::Builder::new()
+                        .name("opensound-genius-album".into())
+                        .spawn(move || {
+                            if let Some(album) = metadata_lookup::fetch_genius_song_album(song_id, &tok) {
+                                if let Ok(mut g) = state.lock() {
+                                    g.enriched_album = Some(album);
+                                }
+                                ctx.request_repaint();
+                            }
+                        })
+                        .ok();
+                }
+            }
         }
     }
 
@@ -351,6 +383,12 @@ impl TagEditorState {
             }
             if let Some(err) = g.cover_error.take() {
                 self.lookup_error = Some(format!("Cover download: {err}"));
+            }
+            if let Some(album) = g.enriched_album.take() {
+                if !album.is_empty() {
+                    self.album = album;
+                    self.touched[2] = true;
+                }
             }
         }
 
@@ -1669,11 +1707,30 @@ pub fn render_active_modal(
                                 .inner_margin(Margin::symmetric(10, 7))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        let q_w = (ui.available_width() - 102.0).max(120.0);
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        egui::ComboBox::from_id_salt("tag_lookup_provider")
+                                            .width(80.0)
+                                            .selected_text(st.lookup_provider.label())
+                                            .show_ui(ui, |ui| {
+                                                for &prov in LookupProvider::ALL {
+                                                    ui.selectable_value(
+                                                        &mut st.lookup_provider,
+                                                        prov,
+                                                        prov.label(),
+                                                    );
+                                                }
+                                            });
+                                        let hint = match st.lookup_provider {
+                                            LookupProvider::Genius => "Search Genius…",
+                                            LookupProvider::ITunes => "Search iTunes…",
+                                            LookupProvider::Deezer => "Search Deezer…",
+                                            LookupProvider::All => "Search Genius / iTunes / Deezer…",
+                                        };
+                                        let q_w = (ui.available_width() - 96.0).max(120.0);
                                         let q_resp = ui.add_sized(
                                             Vec2::new(q_w, 24.0),
                                             egui::TextEdit::singleline(&mut st.lookup_query)
-                                                .hint_text("Online Lookup (Genius / iTunes / Deezer)…"),
+                                                .hint_text(hint),
                                         );
                                         let enter_q = q_resp.lost_focus()
                                             && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -1809,7 +1866,7 @@ pub fn render_active_modal(
                                             });
                                         if let Some(i) = apply_idx {
                                             if let Some(m) = st.lookup_results.get(i).cloned() {
-                                                st.apply_match(&m, ctx);
+                                                st.apply_match(&m, &cfg.genius_api_token, ctx);
                                             }
                                         }
                                     }
