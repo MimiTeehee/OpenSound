@@ -502,6 +502,7 @@ pub struct SettingsModalState {
 
 pub enum ActiveModal {
     None,
+    Onboarding,
     TagEditor(TagEditorState),
     BulkRename(BulkRenameModalState),
     Settings(SettingsModalState),
@@ -510,6 +511,9 @@ pub enum ActiveModal {
 pub enum ModalAction {
     None,
     Close,
+    CompleteOnboarding,
+    OpenOnboarding,
+    StartSfProDownload,
     SaveTags {
         paths: Vec<PathBuf>,
         patch: TagPatch,
@@ -1952,6 +1956,7 @@ pub fn render_active_modal(
     tool_status: &ToolStatus,
     tool_probing: bool,
     tool_installer: &ToolInstaller,
+    sf_fonts: &crate::sf_fonts::SfFontInstaller,
     rpc_status: &RpcConnectionStatus,
     t: &TahoeTheme,
 ) -> ModalAction {
@@ -1961,6 +1966,152 @@ pub fn render_active_modal(
 
     match modal {
         ActiveModal::None => {}
+
+        ActiveModal::Onboarding => {
+            let sf_snap = sf_fonts.snapshot();
+            let sf_installed = crate::sf_fonts::is_sf_pro_installed();
+            if sf_snap.running {
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
+            let close = render_glass_modal(
+                ctx,
+                "onboarding",
+                "Welcome to OpenSound",
+                None,
+                540.0,
+                380.0,
+                t,
+                glass_on,
+                glass_op,
+                |ui, close_flag| {
+                    ui.label(
+                        RichText::new("Quick optional setup for Apple-style typography and media tools.")
+                            .size(12.5)
+                            .color(t.secondary),
+                    );
+                    ui.add_space(12.0);
+
+                    // Apple SF Pro Fonts card
+                    let card_r_fill = t.foreground.gamma_multiply(0.32);
+                    egui::Frame::new()
+                        .fill(card_r_fill)
+                        .stroke(Stroke::new(1.0, t.border))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(14, 12))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Apple SF Pro Fonts").strong().color(t.text));
+                                ui.add_space(6.0);
+                                let badge_txt = if sf_installed { "Installed" } else { "Not installed" };
+                                let badge_col = if sf_installed { t.success } else { t.warning };
+                                ui.label(RichText::new(badge_txt).size(11.5).color(badge_col));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let btn_lbl = if sf_snap.running {
+                                        "Downloading…"
+                                    } else if sf_installed {
+                                        "Reinstall SF Pro"
+                                    } else {
+                                        "Download SF Pro"
+                                    };
+                                    if primary_button(
+                                        ui,
+                                        btn_lbl,
+                                        t,
+                                        !sf_snap.running,
+                                        glass_on,
+                                        glass_op,
+                                    )
+                                    .clicked()
+                                    {
+                                        action = ModalAction::StartSfProDownload;
+                                    }
+                                });
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new("Downloads core SF Pro fonts directly from")
+                                        .size(11.5)
+                                        .color(t.secondary),
+                                );
+                                let link = ui.add(
+                                    egui::Label::new(
+                                        RichText::new("barracudagouda/San-Francisco-Pro-Fonts ↗")
+                                            .size(11.5)
+                                            .color(t.accent)
+                                            .underline(),
+                                    )
+                                    .sense(egui::Sense::click()),
+                                );
+                                if link.hovered() {
+                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if link.clicked() {
+                                    let _ = open::that(crate::sf_fonts::SF_PRO_REPO_URL);
+                                }
+                            });
+                            if sf_snap.running {
+                                ui.add_space(8.0);
+                                let total = sf_snap.total.max(1) as f32;
+                                let frac = (sf_snap.done as f32 / total).clamp(0.0, 1.0);
+                                paint_progress_bar(ui, frac, t);
+                                ui.add_space(3.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Downloading ({}/{}): {}",
+                                        (sf_snap.done + 1).min(sf_snap.total),
+                                        sf_snap.total,
+                                        sf_snap.current_file
+                                    ))
+                                    .size(11.0)
+                                    .color(t.secondary),
+                                );
+                            } else if let Some((ref msg, is_err)) = sf_snap.status {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(msg)
+                                        .size(11.5)
+                                        .color(if is_err { t.warning } else { t.success }),
+                                );
+                            }
+                        });
+
+                    ui.add_space(12.0);
+
+                    // Media tools quick status summary
+                    let ok_count = [
+                        tool_status.ytdlp_ok,
+                        tool_status.spotdl_ok,
+                        tool_status.ffmpeg_ok,
+                    ]
+                    .into_iter()
+                    .filter(|&b| b)
+                    .count();
+                    let tools_msg = if ok_count == 3 {
+                        "Media tools: yt-dlp, spotDL, and FFmpeg are all ready.".to_string()
+                    } else {
+                        format!(
+                            "Media tools: {ok_count}/3 detected (you can install missing tools anytime in the Convert tab)."
+                        )
+                    };
+                    ui.label(
+                        RichText::new(tools_msg)
+                            .size(11.5)
+                            .color(if ok_count == 3 { t.success } else { t.secondary }),
+                    );
+
+                    ui.with_layout(Layout::bottom_up(Align::RIGHT), |ui| {
+                        if primary_button(ui, "Get Started", t, true, glass_on, glass_op).clicked() {
+                            action = ModalAction::CompleteOnboarding;
+                            *close_flag = true;
+                        }
+                    });
+                },
+            );
+            if close && matches!(action, ModalAction::None) {
+                action = ModalAction::CompleteOnboarding;
+            }
+        }
 
         // =====================================================================
         // 1. TAG EDITOR MODAL (WAV Dual-Tag + Online Lookup + Auto BPM & Key)
@@ -2617,6 +2768,75 @@ pub fn render_active_modal(
                             ui.set_min_width(ui.available_width());
                             match st.tab {
                                 SettingsTab::Appearance => {
+                                    ui.add_space(12.0);
+                                    ui.separator();
+                                    ui.add_space(8.0);
+                                    let sf_snap = sf_fonts.snapshot();
+                                    let sf_installed = crate::sf_fonts::is_sf_pro_installed();
+                                    if sf_snap.running {
+                                        ctx.request_repaint_after(std::time::Duration::from_millis(120));
+                                    }
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(26.0);
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        settings_label(ui, SETTINGS_LABEL_W, "SF Pro Fonts", t);
+                                        let btn_lbl = if sf_snap.running {
+                                            "Downloading…"
+                                        } else if sf_installed {
+                                            "Reinstall SF Pro"
+                                        } else {
+                                            "Download SF Pro"
+                                        };
+                                        if secondary_button(ui, btn_lbl, t, glass_on, glass_op)
+                                            .clicked()
+                                            && !sf_snap.running
+                                        {
+                                            action = ModalAction::StartSfProDownload;
+                                        }
+                                        if secondary_button(ui, "Onboarding…", t, glass_on, glass_op)
+                                            .clicked()
+                                        {
+                                            action = ModalAction::OpenOnboarding;
+                                        }
+                                        let link = ui.add(
+                                            egui::Label::new(
+                                                RichText::new("Repo ↗")
+                                                    .size(11.5)
+                                                    .color(t.accent)
+                                                    .underline(),
+                                            )
+                                            .sense(egui::Sense::click()),
+                                        );
+                                        if link.hovered() {
+                                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if link.clicked() {
+                                            let _ = open::that(crate::sf_fonts::SF_PRO_REPO_URL);
+                                        }
+                                    });
+                                    if sf_snap.running {
+                                        ui.add_space(4.0);
+                                        let total = sf_snap.total.max(1) as f32;
+                                        paint_progress_bar(ui, (sf_snap.done as f32 / total).clamp(0.0, 1.0), t);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Downloading ({}/{}): {}",
+                                                (sf_snap.done + 1).min(sf_snap.total),
+                                                sf_snap.total,
+                                                sf_snap.current_file
+                                            ))
+                                            .size(11.0)
+                                            .color(t.secondary),
+                                        );
+                                    } else if let Some((ref msg, is_err)) = sf_snap.status {
+                                        ui.add_space(3.0);
+                                        ui.label(
+                                            RichText::new(msg)
+                                                .size(11.0)
+                                                .color(if is_err { t.warning } else { t.success }),
+                                        );
+                                    }
+                                    ui.add_space(8.0);
                                     ui.horizontal(|ui| {
                                         ui.set_height(26.0);
                                         ui.spacing_mut().item_spacing.x = 6.0;

@@ -1,6 +1,6 @@
 # OpenSound
 
-Native Windows desktop audio player, tagger, batch renamer, downloader, and FFmpeg converter written in Rust (`eframe` / `egui` / `cpal` / `symphonia` / `lofty`).
+A lightweight Windows audio player, tagger, and media converter inspired by Resonic, written in Rust.
 
 ## Features
 
@@ -63,3 +63,7 @@ cargo build --release
 ```
 
 Produces `target\release\OpenSound.exe`. Configuration is stored in `%APPDATA%\OpenSound\config.json`.
+
+## License
+
+Licensed under the [GNU General Public License v3.0](LICENSE).

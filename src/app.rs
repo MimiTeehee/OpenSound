@@ -313,6 +313,7 @@ pub struct OpenSoundApp {
     inline_rename: Option<InlineRenameState>,
     last_visible_edit_fields: Vec<InlineEditField>,
     modal: ActiveModal,
+    sf_fonts: crate::sf_fonts::SfFontInstaller,
     toast: Option<Toast>,
     resizing_sidebar: bool,
     bookmark_drag: Option<(usize, Pos2, bool)>,
@@ -373,6 +374,8 @@ impl OpenSoundApp {
         });
 
         let initial_vis_pos = cfg.visualizer_position;
+        let show_onboarding =
+            !cfg.onboarding_completed && !crate::sf_fonts::is_sf_pro_installed();
         let mut app = Self {
             cfg,
             cfg_dirty_at: None,
@@ -444,7 +447,12 @@ impl OpenSoundApp {
             bg_analyze_pending: Arc::new(AtomicU64::new(0)),
             inline_rename: None,
             last_visible_edit_fields: InlineEditField::ALL.to_vec(),
-            modal: ActiveModal::None,
+            modal: if show_onboarding {
+                ActiveModal::Onboarding
+            } else {
+                ActiveModal::None
+            },
+            sf_fonts: crate::sf_fonts::SfFontInstaller::default(),
             toast: None,
             resizing_sidebar: false,
             bookmark_drag: None,
@@ -2735,6 +2743,10 @@ impl eframe::App for OpenSoundApp {
         }
 
         // 9. Active Modal Overlay (Liquid Glass)
+        if self.sf_fonts.take_needs_reload() {
+            theme::install_tahoe_fonts(ctx);
+            self.notify("Installed Apple SF Pro fonts.", false);
+        }
         if modal_open {
             if matches!(self.modal, ActiveModal::Settings(_)) {
                 ctx.request_repaint_after(Duration::from_millis(500));
@@ -2749,12 +2761,30 @@ impl eframe::App for OpenSoundApp {
                 &tools,
                 probing,
                 &self.tool_installer,
+                &self.sf_fonts,
                 &rpc_status,
                 &t,
             );
             match act {
                 ModalAction::None => {}
-                ModalAction::Close => self.modal = ActiveModal::None,
+                ModalAction::Close => {
+                    if matches!(self.modal, ActiveModal::Onboarding) {
+                        self.cfg.onboarding_completed = true;
+                        self.cfg.save();
+                    }
+                    self.modal = ActiveModal::None;
+                }
+                ModalAction::CompleteOnboarding => {
+                    self.cfg.onboarding_completed = true;
+                    self.cfg.save();
+                    self.modal = ActiveModal::None;
+                }
+                ModalAction::OpenOnboarding => {
+                    self.modal = ActiveModal::Onboarding;
+                }
+                ModalAction::StartSfProDownload => {
+                    self.sf_fonts.start(ctx);
+                }
                 ModalAction::SaveTags {
                     paths,
                     patch,

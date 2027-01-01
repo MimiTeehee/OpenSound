@@ -14,6 +14,7 @@ mod liquid_glass_gl;
 mod metadata_lookup;
 mod modals;
 mod rename;
+mod sf_fonts;
 mod sf_svg;
 mod smtc;
 mod tags;

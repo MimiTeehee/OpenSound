@@ -2,7 +2,8 @@
 name = "opensound"
 version = "0.7.1"
 edition = "2021"
-description = "OpenSound — Lightweight Resonic-inspired native music player with macOS Tahoe Liquid Glass UI, dual-chunk WAV tagging, online cover lookup, BPM/Key detection, batch renaming, and Media Studio (yt-dlp/spotDL + FFmpeg)"
+description = "A lightweight Windows audio player, tagger, and media converter inspired by Resonic, written in Rust."
+license = "GPL-3.0-or-later"
 
 [[bin]]
 name = "OpenSound"

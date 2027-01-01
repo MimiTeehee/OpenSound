@@ -359,6 +359,8 @@ pub struct AppConfig {
     pub single_click_play: bool,
     pub hide_video_files: bool,
     pub close_to_tray: bool,
+    #[serde(default)]
+    pub onboarding_completed: bool,
     pub sidebar_open: bool,
     pub sidebar_width: f32,
     pub visualizer_preset: VisualizerPreset,
@@ -422,6 +424,7 @@ impl Default for AppConfig {
             single_click_play: true,
             hide_video_files: true,
             close_to_tray: false,
+            onboarding_completed: false,
             sidebar_open: true,
             sidebar_width: 232.0,
             visualizer_preset: VisualizerPreset::LiveSpectrum,

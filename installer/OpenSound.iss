@@ -38,6 +38,7 @@ Name: "addtopath"; Description: "Add OpenSound to &PATH"; GroupDescription: "Add
 [Files]
 Source: "..\target\release\OpenSound.exe"; DestDir: "{app}"; DestName: "OpenSound.exe"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\OpenSound"; Filename: "{app}\OpenSound.exe"
