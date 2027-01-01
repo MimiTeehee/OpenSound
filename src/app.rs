@@ -178,7 +178,7 @@ pub fn find_open_explorer_exe(custom_exe: &str) -> Option<PathBuf> {
     let fixed_candidates = [
         PathBuf::from(r"Z:\Projects\RustPilot\OpenExplorer.exe"),
         PathBuf::from(
-            r"C:\Users\Mari\.gemini\antigravity\scratch\rustpilot\target\release\rustpilot.exe",
+            r"C:\Users\Mari\.gemini\antigravity\scratch\rustpilot\target\release\OpenExplorer.exe",
         ),
     ];
     for c in fixed_candidates {

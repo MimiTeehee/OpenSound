@@ -1,6 +1,6 @@
 ; Inno Setup 6 script for OpenSound (Windows x64)
 #ifndef AppVersion
-  #define AppVersion "0.7.1"
+  #define AppVersion "0.7.2"
 #endif
 
 [Setup]
