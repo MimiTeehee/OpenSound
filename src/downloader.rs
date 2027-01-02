@@ -855,7 +855,7 @@ fn install_single_tool_native(
     idx: usize,
     total_tools: usize,
     snap: &Arc<Mutex<InstallUiSnapshot>>,
-    ctx: &eframe::egui::Context,
+    ctx: &egui::Context,
 ) -> Result<(), String> {
     let step_base = idx as f32 / total_tools.max(1) as f32;
     let step_span = 1.0 / total_tools.max(1) as f32;
@@ -990,7 +990,7 @@ impl ToolInstaller {
         &self,
         target: InstallToolTarget,
         current_status: ToolStatus,
-        ctx: &eframe::egui::Context,
+        ctx: &egui::Context,
     ) -> bool {
         if self
             .running
@@ -1236,7 +1236,7 @@ impl DownloadManager {
         }
     }
 
-    pub fn enqueue(&self, jobs: Vec<DownloadJobRequest>, ctx: &eframe::egui::Context) {
+    pub fn enqueue(&self, jobs: Vec<DownloadJobRequest>, ctx: &egui::Context) {
         if jobs.is_empty() {
             return;
         }
@@ -1294,7 +1294,7 @@ fn push_log(
     line: String,
     progress: Option<f32>,
     pl_item: Option<(u32, u32)>,
-    ctx: &eframe::egui::Context,
+    ctx: &egui::Context,
 ) {
     if let Ok(mut s) = shared.snap.lock() {
         if let Some(item) = pl_item {
@@ -1385,7 +1385,7 @@ fn build_command(job: &DownloadJobRequest, cfg: &DownloaderConfig) -> (String, C
 fn run_queue_loop(
     shared: Arc<SharedDl>,
     cfg_arc: Arc<Mutex<DownloaderConfig>>,
-    ctx: eframe::egui::Context,
+    ctx: egui::Context,
 ) {
     loop {
         let next_job = {

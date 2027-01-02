@@ -1,6 +1,6 @@
 [package]
 name = "opensound"
-version = "0.7.4"
+version = "0.8.0"
 edition = "2021"
 description = "A lightweight Windows audio player, tagger, and media converter inspired by Resonic, written in Rust."
 license = "GPL-3.0-or-later"
@@ -10,8 +10,11 @@ name = "OpenSound"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.31", default-features = false, features = ["glow", "accesskit"] }
-egui = "0.31"
+egui = { version = "0.31.1", default-features = false, features = ["accesskit"] }
+egui-winit = { version = "0.31.1", default-features = false, features = ["accesskit", "clipboard", "links"] }
+winit = "0.30.13"
+accesskit_winit = "0.23.1"
+raw-window-handle = "0.6"
 chrono = "0.4"
 dirs = "6"
 open = "5"
@@ -32,6 +35,11 @@ windows = { version = "0.58", features = [
     "Media",
     "Storage_Streams",
     "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Networking_WinHttp",
     "Win32_Security",
@@ -52,7 +60,7 @@ windows = { version = "0.58", features = [
 ] }
 
 [profile.release]
-opt-level = "s"
+opt-level = 3
 lto = "fat"
 codegen-units = 1
 panic = "abort"

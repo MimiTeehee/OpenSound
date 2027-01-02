@@ -8,7 +8,7 @@
 use crate::config::ThemeMode;
 use crate::liquid_glass_gl::{self, GlassDrawParams};
 use crate::sf_svg::{paint_sf, SfSymbol};
-use eframe::egui::{
+use egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Painter, Pos2,
     Rect, Shape, Stroke, StrokeKind, Vec2,
 };
@@ -596,22 +596,35 @@ pub fn squircle_points(rect: Rect, radius: f32) -> Vec<Pos2> {
     }
     let rx = (r * 1.24).min(hw);
     let ry = (r * 1.24).min(hh);
-    const SEG: usize = 10;
-    const INV_N: f32 = 2.0 / 4.6;
-    let mut pts = Vec::with_capacity((SEG + 1) * 4);
-    let push_corner = |pts: &mut Vec<Pos2>, cx: f32, cy: f32, sx: f32, sy: f32, a0: f32, a1: f32| {
-        for i in 0..=SEG {
-            let t = i as f32 / SEG as f32;
-            let theta = a0 + (a1 - a0) * t;
-            let x = cx + sx * rx * theta.cos().abs().powf(INV_N);
-            let y = cy + sy * ry * theta.sin().abs().powf(INV_N);
-            pts.push(Pos2::new(x, y));
+    const UNIT_SQUIRCLE_10: [(f32, f32); 11] = [
+        (1.00000000, 0.00000000),
+        (0.99462836, 0.44638517),
+        (0.97841813, 0.60014087),
+        (0.95106255, 0.70939790),
+        (0.91197217, 0.79370716),
+        (0.86011931, 0.86011931),
+        (0.79370716, 0.91197217),
+        (0.70939790, 0.95106255),
+        (0.60014087, 0.97841813),
+        (0.44638517, 0.99462836),
+        (0.00000000, 1.00000000),
+    ];
+    let mut pts = Vec::with_capacity(UNIT_SQUIRCLE_10.len() * 4);
+    let push_corner = |pts: &mut Vec<Pos2>, cx: f32, cy: f32, sx: f32, sy: f32, reverse: bool| {
+        if reverse {
+            for &(ux, uy) in UNIT_SQUIRCLE_10.iter().rev() {
+                pts.push(Pos2::new(cx + sx * rx * ux, cy + sy * ry * uy));
+            }
+        } else {
+            for &(ux, uy) in &UNIT_SQUIRCLE_10 {
+                pts.push(Pos2::new(cx + sx * rx * ux, cy + sy * ry * uy));
+            }
         }
     };
-    push_corner(&mut pts, rect.right() - rx, rect.top() + ry, 1.0, -1.0, std::f32::consts::FRAC_PI_2, 0.0);
-    push_corner(&mut pts, rect.right() - rx, rect.bottom() - ry, 1.0, 1.0, 0.0, std::f32::consts::FRAC_PI_2);
-    push_corner(&mut pts, rect.left() + rx, rect.bottom() - ry, -1.0, 1.0, std::f32::consts::FRAC_PI_2, 0.0);
-    push_corner(&mut pts, rect.left() + rx, rect.top() + ry, -1.0, -1.0, 0.0, std::f32::consts::FRAC_PI_2);
+    push_corner(&mut pts, rect.right() - rx, rect.top() + ry, 1.0, -1.0, true);
+    push_corner(&mut pts, rect.right() - rx, rect.bottom() - ry, 1.0, 1.0, false);
+    push_corner(&mut pts, rect.left() + rx, rect.bottom() - ry, -1.0, 1.0, true);
+    push_corner(&mut pts, rect.left() + rx, rect.top() + ry, -1.0, -1.0, false);
     pts
 }
 

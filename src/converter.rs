@@ -473,7 +473,7 @@ impl ConverterManager {
         }
     }
 
-    pub fn enqueue(&self, jobs: Vec<ConvertJobRequest>, ctx: &eframe::egui::Context) {
+    pub fn enqueue(&self, jobs: Vec<ConvertJobRequest>, ctx: &egui::Context) {
         if jobs.is_empty() {
             return;
         }
@@ -526,7 +526,7 @@ impl ConverterManager {
     }
 }
 
-fn push_conv_log(shared: &SharedConv, line: String, progress: Option<f32>, ctx: &eframe::egui::Context) {
+fn push_conv_log(shared: &SharedConv, line: String, progress: Option<f32>, ctx: &egui::Context) {
     if let Ok(mut s) = shared.snap.lock() {
         if !line.trim().is_empty() {
             s.status_line = line.clone();
@@ -546,7 +546,7 @@ fn push_conv_log(shared: &SharedConv, line: String, progress: Option<f32>, ctx: 
 fn run_convert_loop(
     shared: Arc<SharedConv>,
     ff_arc: Arc<Mutex<String>>,
-    ctx: eframe::egui::Context,
+    ctx: egui::Context,
 ) {
     #[cfg(windows)]
     use std::os::windows::process::CommandExt;

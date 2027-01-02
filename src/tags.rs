@@ -2,7 +2,7 @@
 //! **dual-chunk WAV tagging** (writes BOTH RIFF `LIST/INFO` AND an embedded
 //! RIFF `ID3 ` ID3v2 chunk while preserving PCM `data` bit-for-bit).
 
-use lofty::config::WriteOptions;
+use lofty::config::{ParseOptions, WriteOptions};
 use lofty::file::{AudioFile, FileType, TaggedFile, TaggedFileExt};
 use lofty::picture::{MimeType, Picture, PictureType};
 use lofty::prelude::{Accessor, ItemKey};
@@ -177,20 +177,24 @@ fn extract_from_tag(tag: &Tag, dst: &mut TrackTags) {
 ///
 /// This seamlessly handles misnamed downloads—such as AAC/MP4 (`ftypisom`) tracks saved with
 /// a `.mp3` extension—so both metadata probing and tag writing work reliably without error.
-fn open_tagged_file_smart(path: &Path) -> Result<TaggedFile, String> {
+fn open_tagged_file_smart(path: &Path, opts: ParseOptions) -> Result<TaggedFile, String> {
     if let Ok(probe) = Probe::open(path) {
-        if let Ok(guessed) = probe.guess_file_type() {
+        if let Ok(guessed) = probe.options(opts).guess_file_type() {
             if let Ok(tf) = guessed.read() {
                 return Ok(tf);
             }
         }
     }
-    lofty::read_from_path(path).map_err(|e| format!("read {}: {e}", path.display()))
+    Probe::open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?
+        .options(opts)
+        .read()
+        .map_err(|e| format!("read {}: {e}", path.display()))
 }
 
 /// Fast metadata + audio properties probe for the file list table and tag editor.
 pub fn probe_file(path: &Path) -> ProbeResult {
-    let Ok(tf) = open_tagged_file_smart(path) else {
+    let Ok(tf) = open_tagged_file_smart(path, ParseOptions::new().read_cover_art(false)) else {
         return ProbeResult::default();
     };
     let props = tf.properties();
@@ -223,7 +227,7 @@ pub fn probe_file(path: &Path) -> ProbeResult {
 
 /// Reads embedded cover art image bytes (if present) from any tagged audio file (including WAV ID3v2).
 pub fn read_cover_art(path: &Path) -> Option<Vec<u8>> {
-    let tf = open_tagged_file_smart(path).ok()?;
+    let tf = open_tagged_file_smart(path, ParseOptions::new().read_properties(false)).ok()?;
     for tag in tf.tags() {
         if let Some(pic) = tag.pictures().first() {
             return Some(pic.data().to_vec());
@@ -393,7 +397,7 @@ fn detect_image_mime(bytes: &[u8]) -> MimeType {
 /// **and** `TagType::RiffInfo` (RIFF `LIST/INFO` chunk — for universal Windows
 /// Explorer / DAW compatibility).
 pub fn write_tag_patch(path: &Path, patch: &TagPatch) -> Result<(), String> {
-    let mut tf = open_tagged_file_smart(path)?;
+    let mut tf = open_tagged_file_smart(path, ParseOptions::new())?;
     let ftype = tf.file_type();
 
     if ftype == FileType::Wav {

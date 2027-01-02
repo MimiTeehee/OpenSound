@@ -1,6 +1,5 @@
 //! Direct per-user Apple SF Pro font installer (downloaded from GitHub with user consent).
 
-use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 

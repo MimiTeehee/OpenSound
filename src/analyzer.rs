@@ -2,9 +2,11 @@
 //!
 //! - **BPM**: Decimated mono log-RMS onset strength envelope (`hop = 512`) → normalized
 //!   autocorrelation comb across `60..=190` BPM with gentle octave prior + parabolic refinement.
-//! - **Key**: Hann-windowed multi-octave Goertzel 12-pitch-class chromagram (`C2..B5`, A4 = 440 Hz)
-//!   correlated via Pearson correlation against **Krumhansl-Schmuckler** major & minor key profiles.
+//! - **Key**: Hann-windowed 4096-point iterative Radix-2 FFT 12-pitch-class chromagram (`C2..B5`,
+//!   A4 = 440 Hz) correlated via Pearson correlation against **Krumhansl-Schmuckler** major & minor
+//!   key profiles.
 
+use std::borrow::Cow;
 use std::f64::consts::PI;
 use std::fs::File;
 use std::io::Read;
@@ -49,24 +51,28 @@ pub fn analyze_file(path: &Path) -> Result<AnalysisResult, String> {
     Ok(analyze_samples(&samples, sr))
 }
 
-/// Pure DSP entry point for analyzing mono PCM samples at `sample_rate`.
-pub fn analyze_samples(samples: &[f32], sample_rate: u32) -> AnalysisResult {
-    if samples.is_empty() || sample_rate < 8_000 {
-        return AnalysisResult::default();
-    }
-    // Decimate to ~22050 Hz via boxcar averaging for fast & anti-aliased analysis
+fn decimate_mono(samples: &[f32], sample_rate: u32) -> (Cow<'_, [f32]>, f64) {
     let decim = (sample_rate / 22_050).max(1) as usize;
-    let (mono, eff_sr) = if decim > 1 {
+    if decim > 1 {
         let mut out = Vec::with_capacity(samples.len() / decim);
         let inv = 1.0 / decim as f32;
         for chunk in samples.chunks_exact(decim) {
             let sum: f32 = chunk.iter().sum();
             out.push(sum * inv);
         }
-        (out, sample_rate as f64 / decim as f64)
+        (Cow::Owned(out), sample_rate as f64 / decim as f64)
     } else {
-        (samples.to_vec(), sample_rate as f64)
-    };
+        (Cow::Borrowed(samples), sample_rate as f64)
+    }
+}
+
+/// Pure DSP entry point for analyzing mono PCM samples at `sample_rate`.
+pub fn analyze_samples(samples: &[f32], sample_rate: u32) -> AnalysisResult {
+    if samples.is_empty() || sample_rate < 8_000 {
+        return AnalysisResult::default();
+    }
+    // Decimate to ~22050 Hz via boxcar averaging (zero-copy Cow::Borrowed when decim == 1)
+    let (mono, eff_sr) = decimate_mono(samples, sample_rate);
 
     let bpm = detect_bpm_internal(&mono, eff_sr);
     let key = detect_key_internal(&mono, eff_sr);
@@ -78,17 +84,8 @@ pub fn detect_bpm(samples: &[f32], sample_rate: u32) -> Option<u32> {
     if samples.is_empty() || sample_rate < 8_000 {
         return None;
     }
-    let decim = (sample_rate / 22_050).max(1) as usize;
-    if decim > 1 {
-        let inv = 1.0 / decim as f32;
-        let mono: Vec<f32> = samples
-            .chunks_exact(decim)
-            .map(|c| c.iter().sum::<f32>() * inv)
-            .collect();
-        detect_bpm_internal(&mono, sample_rate as f64 / decim as f64)
-    } else {
-        detect_bpm_internal(samples, sample_rate as f64)
-    }
+    let (mono, eff_sr) = decimate_mono(samples, sample_rate);
+    detect_bpm_internal(&mono, eff_sr)
 }
 
 #[allow(dead_code)]
@@ -96,17 +93,8 @@ pub fn detect_key(samples: &[f32], sample_rate: u32) -> Option<String> {
     if samples.is_empty() || sample_rate < 8_000 {
         return None;
     }
-    let decim = (sample_rate / 22_050).max(1) as usize;
-    if decim > 1 {
-        let inv = 1.0 / decim as f32;
-        let mono: Vec<f32> = samples
-            .chunks_exact(decim)
-            .map(|c| c.iter().sum::<f32>() * inv)
-            .collect();
-        detect_key_internal(&mono, sample_rate as f64 / decim as f64)
-    } else {
-        detect_key_internal(samples, sample_rate as f64)
-    }
+    let (mono, eff_sr) = decimate_mono(samples, sample_rate);
+    detect_key_internal(&mono, eff_sr)
 }
 
 fn detect_bpm_internal(mono: &[f32], sr: f64) -> Option<u32> {
@@ -245,32 +233,83 @@ fn detect_bpm_internal(mono: &[f32], sr: f64) -> Option<u32> {
     Some(bpm.round().clamp(60.0, 190.0) as u32)
 }
 
+/// In-place iterative Cooley-Tukey Radix-2 FFT (zero external dependencies).
+fn fft_radix2(re: &mut [f64], im: &mut [f64]) {
+    let n = re.len();
+    debug_assert!(n.is_power_of_two() && im.len() == n);
+
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+
+    let mut len = 2usize;
+    while len <= n {
+        let half = len >> 1;
+        let ang = -2.0 * PI / len as f64;
+        let wlen_re = ang.cos();
+        let wlen_im = ang.sin();
+        for start in (0..n).step_by(len) {
+            let mut w_re = 1.0f64;
+            let mut w_im = 0.0f64;
+            for k in 0..half {
+                let u_re = re[start + k];
+                let u_im = im[start + k];
+                let idx = start + k + half;
+                let t_re = re[idx] * w_re - im[idx] * w_im;
+                let t_im = re[idx] * w_im + im[idx] * w_re;
+                re[start + k] = u_re + t_re;
+                im[start + k] = u_im + t_im;
+                re[idx] = u_re - t_re;
+                im[idx] = u_im - t_im;
+                let next_re = w_re * wlen_re - w_im * wlen_im;
+                w_im = w_re * wlen_im + w_im * wlen_re;
+                w_re = next_re;
+            }
+        }
+        len <<= 1;
+    }
+}
+
 fn detect_key_internal(mono: &[f32], sr: f64) -> Option<String> {
-    let win: usize = if sr > 26_000.0 { 8192 } else { 4096 };
-    if mono.len() < win {
+    const WIN: usize = 4096;
+    if mono.len() < WIN {
         return None;
     }
 
-    let hann: Vec<f64> = (0..win)
-        .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f64 / (win - 1) as f64).cos()))
+    let hann: Vec<f64> = (0..WIN)
+        .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f64 / (WIN - 1) as f64).cos()))
         .collect();
 
-    // Precompute Goertzel coefficients for MIDI notes C2 (36) through B5 (83), A4 = 440 Hz
-    let mut bins: Vec<(usize, f64)> = Vec::with_capacity(48);
+    // Precompute FFT bin interpolators for MIDI notes C2 (36) through B5 (83), A4 = 440 Hz
+    let mut bins: Vec<(usize, usize, f64)> = Vec::with_capacity(48);
     let nyquist_guard = sr * 0.45;
+    let half_win = WIN / 2;
     for midi in 36u32..=83u32 {
         let freq = 440.0 * 2.0f64.powf((midi as f64 - 69.0) / 12.0);
         if freq < nyquist_guard {
-            let omega = 2.0 * PI * freq / sr;
-            let coeff = 2.0 * omega.cos();
-            let pc = (midi % 12) as usize;
-            bins.push((pc, coeff));
+            let bin_f = freq * WIN as f64 / sr;
+            let k0 = bin_f.floor() as usize;
+            if k0 + 1 < half_win {
+                let frac = bin_f - k0 as f64;
+                let pc = (midi % 12) as usize;
+                bins.push((pc, k0, frac));
+            }
         }
     }
 
     // Sample up to 96 evenly distributed frames across the analysis window for speed & accuracy
-    let max_start = mono.len() - win;
-    let total_possible = (max_start / (win / 2)).max(1) + 1;
+    let max_start = mono.len() - WIN;
+    let total_possible = (max_start / (WIN / 2)).max(1) + 1;
     let n_eval = total_possible.min(96);
     let step = if n_eval <= 1 {
         0
@@ -279,15 +318,17 @@ fn detect_key_internal(mono: &[f32], sr: f64) -> Option<String> {
     };
 
     let mut chroma = [0.0f64; 12];
-    let mut frame_buf = vec![0.0f64; win];
+    let mut re = vec![0.0f64; WIN];
+    let mut im = vec![0.0f64; WIN];
     let mut total_energy = 0.0f64;
 
     for f in 0..n_eval {
         let start = (f * step).min(max_start);
         let mut frame_sq = 0.0f64;
-        for i in 0..win {
+        for i in 0..WIN {
             let v = mono[start + i] as f64 * hann[i];
-            frame_buf[i] = v;
+            re[i] = v;
+            im[i] = 0.0;
             frame_sq += v * v;
         }
         if frame_sq < 1e-8 {
@@ -295,16 +336,12 @@ fn detect_key_internal(mono: &[f32], sr: f64) -> Option<String> {
         }
         total_energy += frame_sq;
 
-        for &(pc, coeff) in &bins {
-            let mut s1 = 0.0f64;
-            let mut s2 = 0.0f64;
-            for &x in &frame_buf {
-                let s0 = x + coeff * s1 - s2;
-                s2 = s1;
-                s1 = s0;
-            }
-            let power = (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0);
-            chroma[pc] += power.sqrt();
+        fft_radix2(&mut re, &mut im);
+
+        for &(pc, k0, frac) in &bins {
+            let m0 = re[k0].hypot(im[k0]);
+            let m1 = re[k0 + 1].hypot(im[k0 + 1]);
+            chroma[pc] += m0 + (m1 - m0) * frac;
         }
     }
 

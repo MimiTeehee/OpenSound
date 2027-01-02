@@ -25,7 +25,7 @@ use crate::sf_svg::SfSymbol;
 use crate::tags::{self, TagPatch, TrackTags};
 use crate::theme::{self, TahoeTheme};
 use crate::tray;
-use eframe::egui::{
+use egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Id, Layout, Margin, Order, Pos2, Rect,
     RichText, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
 };

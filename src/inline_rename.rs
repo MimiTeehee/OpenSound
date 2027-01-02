@@ -13,7 +13,7 @@ use crate::glass::WinCtrlShortcuts;
 use crate::rename::{sanitize_filename_stem, RenamePreviewItem};
 use crate::tags::{TagPatch, TrackTags};
 use crate::theme::TahoeTheme;
-use eframe::egui::{self, Color32, CornerRadius, Event, FontId, Key, Modifiers, Pos2, Rect, Stroke};
+use egui::{self, Color32, CornerRadius, Event, FontId, Key, Modifiers, Pos2, Rect, Stroke};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};

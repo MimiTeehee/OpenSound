@@ -38,8 +38,8 @@ pub struct WaveformData {
 }
 
 pub struct WaveformCache {
-    current: Arc<Mutex<Option<WaveformData>>>,
-    cache: Arc<Mutex<(HashMap<PathBuf, WaveformData>, VecDeque<PathBuf>)>>,
+    current: Arc<Mutex<Option<Arc<WaveformData>>>>,
+    cache: Arc<Mutex<(HashMap<PathBuf, Arc<WaveformData>>, VecDeque<PathBuf>)>>,
     job_gen: Arc<AtomicU64>,
 }
 
@@ -52,11 +52,11 @@ impl WaveformCache {
         }
     }
 
-    pub fn request(&self, path: &Path, ctx: &eframe::egui::Context) {
+    pub fn request(&self, path: &Path, ctx: &egui::Context) {
         if let Ok(c) = self.cache.lock() {
             if let Some(hit) = c.0.get(path) {
                 if let Ok(mut cur) = self.current.lock() {
-                    *cur = Some(hit.clone());
+                    *cur = Some(Arc::clone(hit));
                 }
                 return;
             }
@@ -64,12 +64,12 @@ impl WaveformCache {
         let gen = self.job_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let p = path.to_path_buf();
         if let Ok(mut cur) = self.current.lock() {
-            *cur = Some(WaveformData {
+            *cur = Some(Arc::new(WaveformData {
                 path: p.clone(),
                 peaks: vec![StereoPeak::default(); WAVEFORM_BUCKETS],
                 filled_buckets: 0,
                 complete: false,
-            });
+            }));
         }
         let cur_arc = Arc::clone(&self.current);
         let cache_arc = Arc::clone(&self.cache);
@@ -84,8 +84,10 @@ impl WaveformCache {
                 }
                 if gen_arc.load(Ordering::Acquire) == gen {
                     if let Ok(mut cur) = cur_arc.lock() {
-                        if let Some(ref mut wf) = *cur {
+                        if let Some(existing) = cur.take() {
+                            let mut wf = Arc::try_unwrap(existing).unwrap_or_else(|a| (*a).clone());
                             wf.complete = true;
+                            let wf_arc = Arc::new(wf);
                             if let Ok(mut c) = cache_arc.lock() {
                                 if !c.0.contains_key(&p) {
                                     c.1.push_back(p.clone());
@@ -95,8 +97,9 @@ impl WaveformCache {
                                         }
                                     }
                                 }
-                                c.0.insert(p, wf.clone());
+                                c.0.insert(p, Arc::clone(&wf_arc));
                             }
+                            *cur = Some(wf_arc);
                         }
                     }
                     ctx.request_repaint();
@@ -105,8 +108,21 @@ impl WaveformCache {
             .ok();
     }
 
-    pub fn current(&self) -> Option<WaveformData> {
+    pub fn current(&self) -> Option<Arc<WaveformData>> {
         self.current.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn shrink(&self) {
+        self.job_gen.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut cur) = self.current.lock() {
+            *cur = None;
+        }
+        if let Ok(mut c) = self.cache.lock() {
+            c.0.clear();
+            c.0.shrink_to_fit();
+            c.1.clear();
+            c.1.shrink_to_fit();
+        }
     }
 }
 
@@ -114,8 +130,8 @@ fn compute_waveform_symphonia(
     path: &Path,
     gen: u64,
     gen_arc: &AtomicU64,
-    cur_arc: &Mutex<Option<WaveformData>>,
-    ctx: &eframe::egui::Context,
+    cur_arc: &Mutex<Option<Arc<WaveformData>>>,
+    ctx: &egui::Context,
 ) -> Result<(), String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
@@ -148,6 +164,13 @@ fn compute_waveform_symphonia(
     let mut peaks = vec![StereoPeak::default(); WAVEFORM_BUCKETS];
     let mut frame_cursor = 0u64;
     let mut last_bucket_pub = 0usize;
+    let tf_denom = total_frames.max(1);
+    let mut cur_bucket = 0usize;
+    let mut next_bucket_frame = if total_frames > 0 {
+        ((tf_denom as u128 + WAVEFORM_BUCKETS as u128 - 1) / WAVEFORM_BUCKETS as u128) as u64
+    } else {
+        u64::MAX
+    };
 
     // If total_frames is unknown (rare VBR/stream), accumulate dynamic blocks and resample at end
     let mut dyn_blocks: Vec<StereoPeak> = Vec::new();
@@ -176,10 +199,14 @@ fn compute_waveform_symphonia(
         let chs = decoded.spec().channels.count();
         let mut update_sample = |l: f32, r: f32| {
             if total_frames > 0 {
-                let b = ((frame_cursor as u128 * WAVEFORM_BUCKETS as u128)
-                    / total_frames.max(1) as u128)
-                    .min((WAVEFORM_BUCKETS - 1) as u128) as usize;
-                let pk = &mut peaks[b];
+                while frame_cursor >= next_bucket_frame && cur_bucket < WAVEFORM_BUCKETS - 1 {
+                    cur_bucket += 1;
+                    next_bucket_frame = (((cur_bucket as u128 + 1) * tf_denom as u128
+                        + WAVEFORM_BUCKETS as u128
+                        - 1)
+                        / WAVEFORM_BUCKETS as u128) as u64;
+                }
+                let pk = &mut peaks[cur_bucket];
                 if l < pk.l_min { pk.l_min = l; }
                 if l > pk.l_max { pk.l_max = l; }
                 if r < pk.r_min { pk.r_min = r; }
@@ -252,14 +279,18 @@ fn compute_waveform_symphonia(
         }
 
         if total_frames > 0 {
-            let cur_b = ((frame_cursor as u128 * WAVEFORM_BUCKETS as u128)
-                / total_frames.max(1) as u128) as usize;
+            let cur_b = cur_bucket;
             if cur_b >= last_bucket_pub + 48 {
                 last_bucket_pub = cur_b;
                 if let Ok(mut guard) = cur_arc.lock() {
-                    if let Some(ref mut wf) = *guard {
-                        wf.peaks.copy_from_slice(&peaks);
-                        wf.filled_buckets = cur_b.min(WAVEFORM_BUCKETS);
+                    if let Some(ref existing) = *guard {
+                        let wf = Arc::new(WaveformData {
+                            path: existing.path.clone(),
+                            peaks: peaks.clone(),
+                            filled_buckets: cur_b.min(WAVEFORM_BUCKETS),
+                            complete: false,
+                        });
+                        *guard = Some(wf);
                     }
                 }
                 ctx.request_repaint();
@@ -285,9 +316,13 @@ fn compute_waveform_symphonia(
 
     if gen_arc.load(Ordering::Acquire) == gen {
         if let Ok(mut guard) = cur_arc.lock() {
-            if let Some(ref mut wf) = *guard {
-                wf.peaks = peaks;
-                wf.filled_buckets = WAVEFORM_BUCKETS;
+            if let Some(ref existing) = *guard {
+                *guard = Some(Arc::new(WaveformData {
+                    path: existing.path.clone(),
+                    peaks,
+                    filled_buckets: WAVEFORM_BUCKETS,
+                    complete: existing.complete,
+                }));
             }
         }
     }
@@ -298,8 +333,8 @@ fn compute_waveform_ffmpeg(
     path: &Path,
     gen: u64,
     gen_arc: &AtomicU64,
-    cur_arc: &Mutex<Option<WaveformData>>,
-    ctx: &eframe::egui::Context,
+    cur_arc: &Mutex<Option<Arc<WaveformData>>>,
+    ctx: &egui::Context,
 ) -> Result<(), String> {
     #[cfg(windows)]
     use std::os::windows::process::CommandExt;
@@ -355,9 +390,13 @@ fn compute_waveform_ffmpeg(
     resample_blocks_into(&blocks, &mut peaks);
     if gen_arc.load(Ordering::Acquire) == gen {
         if let Ok(mut guard) = cur_arc.lock() {
-            if let Some(ref mut wf) = *guard {
-                wf.peaks = peaks;
-                wf.filled_buckets = WAVEFORM_BUCKETS;
+            if let Some(ref existing) = *guard {
+                *guard = Some(Arc::new(WaveformData {
+                    path: existing.path.clone(),
+                    peaks,
+                    filled_buckets: WAVEFORM_BUCKETS,
+                    complete: existing.complete,
+                }));
             }
         }
         ctx.request_repaint();

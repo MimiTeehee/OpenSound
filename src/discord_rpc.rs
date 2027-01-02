@@ -1118,7 +1118,8 @@ fn rpc_worker_loop(shared: Arc<(Mutex<SharedState>, Condvar)>) {
     let mut last_sent_gen = 0u64;
     let mut last_sent_payload: Option<String> = None;
     let mut last_send_at = Instant::now() - Duration::from_secs(10);
-    let mut last_connect_try = Instant::now() - Duration::from_secs(10);
+    let mut last_connect_try = Instant::now() - Duration::from_secs(20);
+    let mut connect_backoff_secs = 4u64;
     let mut nonce = 1u64;
 
     loop {
@@ -1129,16 +1130,23 @@ fn rpc_worker_loop(shared: Arc<(Mutex<SharedState>, Condvar)>) {
                 Err(_) => return,
             };
             if !st.shutdown && st.generation == last_sent_gen {
-                let wait_dur = if pipe.is_some() {
-                    Duration::from_millis(1200)
+                if !st.cfg.enabled {
+                    st = match cvar.wait(st) {
+                        Ok(v) => v,
+                        Err(_) => return,
+                    };
                 } else {
-                    Duration::from_millis(3000)
-                };
-                let (guard, _) = match cvar.wait_timeout(st, wait_dur) {
-                    Ok(v) => v,
-                    Err(_) => return,
-                };
-                st = guard;
+                    let wait_dur = if pipe.is_some() {
+                        Duration::from_millis(1200)
+                    } else {
+                        Duration::from_secs(connect_backoff_secs)
+                    };
+                    let (guard, _) = match cvar.wait_timeout(st, wait_dur) {
+                        Ok(v) => v,
+                        Err(_) => return,
+                    };
+                    st = guard;
+                }
             }
             let cover = lookup_cached_or_remembered_cover(&st);
             (
@@ -1171,6 +1179,7 @@ fn rpc_worker_loop(shared: Arc<(Mutex<SharedState>, Condvar)>) {
             connected_client_id.clear();
             last_sent_payload = None;
             last_sent_gen = generation;
+            connect_backoff_secs = 4;
             set_status(&shared, RpcConnectionStatus::Disabled);
             continue;
         }
@@ -1180,6 +1189,7 @@ fn rpc_worker_loop(shared: Arc<(Mutex<SharedState>, Condvar)>) {
             connected_client_id.clear();
             last_sent_payload = None;
             last_sent_gen = generation;
+            connect_backoff_secs = 4;
             set_status(
                 &shared,
                 RpcConnectionStatus::Error("Application ID must be 17–22 digits".to_string()),
@@ -1204,13 +1214,17 @@ fn rpc_worker_loop(shared: Arc<(Mutex<SharedState>, Condvar)>) {
                 pipe = None;
                 connected_client_id.clear();
                 last_sent_payload = None;
+                connect_backoff_secs = 4;
                 set_status(&shared, RpcConnectionStatus::Error(err));
             }
         }
 
-        // 5. Connect & Handshake when disconnected (throttled to every ~4s unless config changed)
+        // 5. Connect & Handshake when disconnected (4s -> 8s -> 15s backoff, reset on track/config change)
         if pipe.is_none() {
-            let allow_try = last_connect_try.elapsed() >= Duration::from_secs(4)
+            if generation != last_sent_gen {
+                connect_backoff_secs = 4;
+            }
+            let allow_try = last_connect_try.elapsed() >= Duration::from_secs(connect_backoff_secs)
                 || generation != last_sent_gen;
             if !allow_try {
                 continue;
@@ -1219,10 +1233,15 @@ fn rpc_worker_loop(shared: Arc<(Mutex<SharedState>, Condvar)>) {
             match win_pipe::DiscordPipe::connect() {
                 None => {
                     last_sent_gen = generation;
+                    connect_backoff_secs = match connect_backoff_secs {
+                        0..=4 => 8,
+                        _ => 15,
+                    };
                     set_status(&shared, RpcConnectionStatus::WaitingForDiscord);
                     continue;
                 }
                 Some(new_pipe) => {
+                    connect_backoff_secs = 4;
                     let hs = build_handshake_payload(trimmed_id);
                     if let Err(e) = new_pipe.write_frame(OP_HANDSHAKE, &hs) {
                         set_status(&shared, RpcConnectionStatus::Error(e));

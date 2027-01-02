@@ -8,8 +8,8 @@
 #![allow(dead_code)]
 
 use egui::{Color32, ColorImage, Mesh, Painter, Pos2, Rect, Shape, TextureHandle, TextureOptions, Vec2};
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::cell::RefCell;
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SfSymbol {
@@ -347,47 +347,89 @@ pub fn rasterize_sf_symbol(sym: SfSymbol) -> Option<ColorImage> {
     rasterize_sf_symbol_px(sym, 32)
 }
 
-fn tex_cache() -> &'static Mutex<HashMap<(SfSymbol, u32), TextureHandle>> {
-    static CACHE: OnceLock<Mutex<HashMap<(SfSymbol, u32), TextureHandle>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
+const ATLAS_SIZE: usize = 384;
+const ATLAS_GRID: usize = 10;
+const ATLAS_CELL: usize = 38;
+const ATLAS_PAD: usize = 1;
+const ATLAS_GLYPH: u32 = (ATLAS_CELL - ATLAS_PAD * 2) as u32;
 
-fn get_or_upload_texture(ctx: &egui::Context, sym: SfSymbol, bucket_px: u32) -> Option<egui::TextureId> {
-    let mut guard = tex_cache().lock().ok()?;
-    if let Some(handle) = guard.get(&(sym, bucket_px)) {
-        return Some(handle.id());
+const _: () = assert!(SfSymbol::ALL.len() <= ATLAS_GRID * ATLAS_GRID);
+
+#[inline]
+pub const fn sf_atlas_uv(sym: SfSymbol) -> Rect {
+    let idx = sym as usize;
+    let col = idx % ATLAS_GRID;
+    let row = idx / ATLAS_GRID;
+    let inv = 1.0 / ATLAS_SIZE as f32;
+    let x0 = (col * ATLAS_CELL + ATLAS_PAD) as f32 * inv;
+    let y0 = (row * ATLAS_CELL + ATLAS_PAD) as f32 * inv;
+    let x1 = (col * ATLAS_CELL + ATLAS_PAD + ATLAS_GLYPH as usize) as f32 * inv;
+    let y1 = (row * ATLAS_CELL + ATLAS_PAD + ATLAS_GLYPH as usize) as f32 * inv;
+    Rect {
+        min: Pos2 { x: x0, y: y0 },
+        max: Pos2 { x: x1, y: y1 },
     }
-    let img = rasterize_sf_symbol_px(sym, bucket_px)?;
-    let handle = ctx.load_texture(
-        format!("sf_svg_{:?}_{}", sym, bucket_px),
-        img,
-        TextureOptions::LINEAR,
-    );
-    let id = handle.id();
-    guard.insert((sym, bucket_px), handle);
-    Some(id)
 }
 
-/// Paints an authentic `brendanballon/sfsymbols-svg` SF Symbol centered inside `rect` with dynamic tint `color`.
+/// Builds the single 384×384 (10×10 grid) SF Symbol atlas once on first demand.
+pub fn rasterize_sf_symbol_atlas() -> ColorImage {
+    let mut pixels = vec![Color32::TRANSPARENT; ATLAS_SIZE * ATLAS_SIZE];
+    for (idx, &sym) in SfSymbol::ALL.iter().enumerate() {
+        let Some(glyph) = rasterize_sf_symbol_px(sym, ATLAS_GLYPH) else {
+            continue;
+        };
+        let col = idx % ATLAS_GRID;
+        let row = idx / ATLAS_GRID;
+        let dst_x0 = col * ATLAS_CELL + ATLAS_PAD;
+        let dst_y0 = row * ATLAS_CELL + ATLAS_PAD;
+        let gw = glyph.size[0];
+        let gh = glyph.size[1];
+        for gy in 0..gh {
+            let src_row = gy * gw;
+            let dst_row = (dst_y0 + gy) * ATLAS_SIZE + dst_x0;
+            pixels[dst_row..dst_row + gw].copy_from_slice(&glyph.pixels[src_row..src_row + gw]);
+        }
+    }
+    ColorImage {
+        size: [ATLAS_SIZE, ATLAS_SIZE],
+        pixels,
+    }
+}
+
+thread_local! {
+    static ATLAS_TEX: RefCell<Option<(TextureHandle, egui::TextureId)>> = const { RefCell::new(None) };
+}
+
+#[inline]
+fn get_or_upload_atlas(ctx: &egui::Context) -> (egui::TextureId, bool) {
+    ATLAS_TEX.with(|cell| {
+        if let Some((_, id)) = *cell.borrow() {
+            return (id, true);
+        }
+        static ATLAS_IMG: OnceLock<ColorImage> = OnceLock::new();
+        let img = ATLAS_IMG.get_or_init(rasterize_sf_symbol_atlas).clone();
+        let handle = ctx.load_texture("sf_svg_atlas_384", img, TextureOptions::LINEAR);
+        let id = handle.id();
+        *cell.borrow_mut() = Some((handle, id));
+        (id, true)
+    })
+}
+
+/// Paints an authentic `brendanballon/sfsymbols-svg` SF Symbol centered inside `rect` with dynamic tint `color`
+/// using the single 384×384 packed texture atlas (zero locks, single TextureId across all symbols).
 #[inline]
 pub fn paint_sf(p: &Painter, sym: SfSymbol, rect: Rect, color: Color32) {
     let side = rect.width().min(rect.height()).max(1.0);
     let ppp = p.ctx().pixels_per_point().max(0.5);
-    let bucket = sf_tex_bucket(side * ppp);
     let snapped_side = (side * ppp).round().max(1.0) / ppp;
     let snapped_min = Pos2::new(
         ((rect.center().x - snapped_side * 0.5) * ppp).round() / ppp,
         ((rect.center().y - snapped_side * 0.5) * ppp).round() / ppp,
     );
     let draw_r = Rect::from_min_size(snapped_min, Vec2::splat(snapped_side));
-    if let Some(tex_id) = get_or_upload_texture(p.ctx(), sym, bucket) {
-        p.image(
-            tex_id,
-            draw_r,
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            color,
-        );
-    }
+    let (tex_id, _) = get_or_upload_atlas(p.ctx());
+    let uv = sf_atlas_uv(sym);
+    p.image(tex_id, draw_r, uv, color);
 }
 
 /// Paints an authentic SF Symbol rotated around `rect.center()` by `angle_rad` radians
@@ -395,11 +437,8 @@ pub fn paint_sf(p: &Painter, sym: SfSymbol, rect: Rect, color: Color32) {
 #[allow(dead_code)]
 pub fn paint_sf_rotated(p: &Painter, sym: SfSymbol, rect: Rect, color: Color32, angle_rad: f32) {
     let side = rect.width().min(rect.height()).max(1.0);
-    let ppp = p.ctx().pixels_per_point().max(0.5);
-    let bucket = sf_tex_bucket(side * ppp);
-    let Some(tex_id) = get_or_upload_texture(p.ctx(), sym, bucket) else {
-        return;
-    };
+    let (tex_id, _) = get_or_upload_atlas(p.ctx());
+    let uv = sf_atlas_uv(sym);
     let half = side * 0.5;
     let c = rect.center();
     let (sin_a, cos_a) = angle_rad.sin_cos();
@@ -408,10 +447,10 @@ pub fn paint_sf_rotated(p: &Painter, sym: SfSymbol, rect: Rect, color: Color32, 
     };
     let mut mesh = Mesh::with_texture(tex_id);
     let corners = [
-        (rot(-half, -half), Pos2::new(0.0, 0.0)),
-        (rot(half, -half), Pos2::new(1.0, 0.0)),
-        (rot(half, half), Pos2::new(1.0, 1.0)),
-        (rot(-half, half), Pos2::new(0.0, 1.0)),
+        (rot(-half, -half), Pos2::new(uv.min.x, uv.min.y)),
+        (rot(half, -half), Pos2::new(uv.max.x, uv.min.y)),
+        (rot(half, half), Pos2::new(uv.max.x, uv.max.y)),
+        (rot(-half, half), Pos2::new(uv.min.x, uv.max.y)),
     ];
     for (pos, uv) in corners {
         mesh.vertices.push(egui::epaint::Vertex { pos, uv, color });
@@ -449,6 +488,35 @@ mod tests {
             let img16 = rasterize_sf_symbol_px(sym, 16).unwrap();
             let solid = img16.pixels.iter().filter(|c| c.a() >= 80).count();
             assert!(solid >= 24, "{sym:?} at 16px too faint ({solid} pixels)");
+        }
+    }
+
+    #[test]
+    fn test_sf_symbol_atlas_packs_all_symbols() {
+        assert!(SfSymbol::ALL.len() <= ATLAS_GRID * ATLAS_GRID);
+        let atlas = rasterize_sf_symbol_atlas();
+        assert_eq!(atlas.size, [ATLAS_SIZE, ATLAS_SIZE]);
+        for (i, &sym) in SfSymbol::ALL.iter().enumerate() {
+            assert_eq!(sym as usize, i, "SfSymbol::ALL must match enum order for {sym:?}");
+            let uv = sf_atlas_uv(sym);
+            assert!(uv.min.x >= 0.0 && uv.max.x <= 1.0);
+            assert!(uv.min.y >= 0.0 && uv.max.y <= 1.0);
+            assert!(uv.width() > 0.0 && uv.height() > 0.0);
+            let col = i % ATLAS_GRID;
+            let row = i / ATLAS_GRID;
+            let mut non_empty = 0usize;
+            for gy in 0..ATLAS_GLYPH as usize {
+                for gx in 0..ATLAS_GLYPH as usize {
+                    let px = atlas.pixels[(row * ATLAS_CELL + ATLAS_PAD + gy) * ATLAS_SIZE + (col * ATLAS_CELL + ATLAS_PAD + gx)];
+                    assert_eq!(px.r(), px.a());
+                    assert_eq!(px.g(), px.a());
+                    assert_eq!(px.b(), px.a());
+                    if px.a() > 20 {
+                        non_empty += 1;
+                    }
+                }
+            }
+            assert!(non_empty > 8, "Atlas slot for {sym:?} rendered blank");
         }
     }
 }

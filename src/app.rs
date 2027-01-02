@@ -32,7 +32,7 @@ use crate::tray::{self, TrayAction, TrayController};
 use crate::visualizers::{self, VisualizerState};
 use crate::waveform::WaveformCache;
 use chrono::{DateTime, Local};
-use eframe::egui::{
+use egui::{
     self, Align, Align2, Color32, CornerRadius, Event, FontId, Id, Key, LayerId, Layout, Margin,
     Order, PointerButton, Pos2, Rect, RichText, Stroke, StrokeKind, TextureHandle, TextureOptions,
     Ui, Vec2, ViewportCommand,
@@ -49,11 +49,30 @@ pub struct TrackEntry {
     pub path: PathBuf,
     pub file_name: String,
     pub size_bytes: u64,
+    pub size_str: String,
     pub modified: Option<SystemTime>,
     pub modified_str: String,
     pub duration_secs: f64,
+    pub dur_str: String,
+    pub bpm_key_str: String,
     pub tags: TrackTags,
     pub probed: bool,
+}
+
+impl TrackEntry {
+    #[inline]
+    fn refresh_dur_str(&mut self) {
+        self.dur_str = if self.duration_secs > 0.0 {
+            format_duration_tenths(self.duration_secs)
+        } else {
+            "—".into()
+        };
+    }
+
+    #[inline]
+    fn refresh_bpm_key_str(&mut self) {
+        self.bpm_key_str = format_bpm_key(&self.tags.bpm, &self.tags.key);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -235,15 +254,19 @@ pub struct OpenSoundApp {
     wallpaper_sig: Option<(String, u64)>,
     wallpaper_avg_srgb: Option<[f32; 3]>,
     last_wp_poll: Instant,
+    wp_load_rx: Option<std::sync::mpsc::Receiver<Option<DecodedWallpaper>>>,
+    wp_loading_sig: Option<(String, u64)>,
 
     // Core audio, visualizer, studio, tray & SMTC engines
     audio: Arc<AudioEngine>,
     waveform: WaveformCache,
+    waveform_needs_reload: bool,
     vis: VisualizerState,
     downloader: DownloadManager,
     converter: ConverterManager,
     tool_status: Arc<Mutex<ToolStatus>>,
     tool_probing: Arc<AtomicBool>,
+    tools_probed: bool,
     tool_installer: ToolInstaller,
     last_install_gen: u64,
     detected_open_explorer: Option<PathBuf>,
@@ -252,6 +275,7 @@ pub struct OpenSoundApp {
     last_synced_path: Option<PathBuf>,
     last_audio_err: Option<String>,
     last_frame_at: Instant,
+    hidden_trimmed: bool,
 
     // Tray, Windows SMTC, Discord RPC & cached active track cover art
     tray: TrayController,
@@ -259,6 +283,9 @@ pub struct OpenSoundApp {
     smtc: SmtcController,
     discord_rpc: DiscordRpcController,
     active_rpc_tags_cache: Option<(PathBuf, TrackTags)>,
+    cached_active_track_idx: Option<usize>,
+    cached_tooltip_state: Option<(Option<PathBuf>, bool)>,
+    cached_tray_tooltip: String,
     active_cover_path: Option<PathBuf>,
     active_cover_bytes: Option<Vec<u8>>,
     active_cover_tex: Option<TextureHandle>,
@@ -268,6 +295,7 @@ pub struct OpenSoundApp {
     focus_region: FocusRegion,
     effective_vis_pos: VisualizerPosition,
     auto_compact_active: bool,
+    has_active_track: bool,
     studio_state: MediaStudioState,
 
     // Native Win32 OLE drag, internal drop targets, & OpenExplorer rubber-band marquee
@@ -297,6 +325,11 @@ pub struct OpenSoundApp {
     filter_text: String,
     last_playlist_filter: String,
     focus_filter_req: FilterFocusReq,
+    cached_filtered_tracks: Vec<usize>,
+    cached_filtered_subdirs: Vec<usize>,
+    cached_visible_rows: Vec<ListRow>,
+    cached_track_start_offset: usize,
+    rows_cache_dirty: bool,
 
     // Breadcrumb / editable address bar
     address_editing: bool,
@@ -322,13 +355,13 @@ pub struct OpenSoundApp {
 }
 
 impl OpenSoundApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, initial_arg: Option<PathBuf>) -> Self {
+    pub fn new(egui_ctx: &egui::Context, initial_arg: Option<PathBuf>) -> Self {
         let mut cfg = AppConfig::load();
         let theme = TahoeTheme::for_mode(cfg.theme_mode);
-        theme::install_tahoe_fonts(&cc.egui_ctx, &cfg.ui_font);
-        theme.apply_to_egui(&cc.egui_ctx);
-        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
-        cc.egui_ctx.set_zoom_factor(cfg.ui_scale);
+        theme::install_tahoe_fonts(egui_ctx, &cfg.ui_font);
+        theme.apply_to_egui(egui_ctx);
+        egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        egui_ctx.set_zoom_factor(cfg.ui_scale);
 
         let audio = Arc::new(AudioEngine::new());
         audio.set_volume(cfg.volume);
@@ -385,13 +418,17 @@ impl OpenSoundApp {
             wallpaper_sig: None,
             wallpaper_avg_srgb: None,
             last_wp_poll: Instant::now() - Duration::from_secs(10),
+            wp_load_rx: None,
+            wp_loading_sig: None,
             audio,
             waveform: WaveformCache::new(),
+            waveform_needs_reload: false,
             vis: VisualizerState::new(),
             downloader,
             converter,
             tool_status: Arc::new(Mutex::new(ToolStatus::default())),
             tool_probing: Arc::new(AtomicBool::new(false)),
+            tools_probed: false,
             tool_installer: ToolInstaller::new(),
             last_install_gen: 0,
             detected_open_explorer: detected_oe,
@@ -400,11 +437,15 @@ impl OpenSoundApp {
             last_synced_path: None,
             last_audio_err: None,
             last_frame_at: Instant::now(),
+            hidden_trimmed: false,
             tray: TrayController::new(),
             tray_handler_installed: false,
             smtc: SmtcController::new(),
             discord_rpc,
             active_rpc_tags_cache: None,
+            cached_active_track_idx: None,
+            cached_tooltip_state: None,
+            cached_tray_tooltip: String::new(),
             active_cover_path: None,
             active_cover_bytes: None,
             active_cover_tex: None,
@@ -412,6 +453,7 @@ impl OpenSoundApp {
             focus_region: FocusRegion::Explorer,
             effective_vis_pos: initial_vis_pos,
             auto_compact_active: false,
+            has_active_track: false,
             studio_state,
             pending_drag: None,
             drop_targets: Vec::new(),
@@ -437,6 +479,11 @@ impl OpenSoundApp {
             filter_text: String::new(),
             last_playlist_filter: String::new(),
             focus_filter_req: FilterFocusReq::None,
+            cached_filtered_tracks: Vec::new(),
+            cached_filtered_subdirs: Vec::new(),
+            cached_visible_rows: Vec::new(),
+            cached_track_start_offset: 0,
+            rows_cache_dirty: true,
             address_editing: false,
             address_edit_text: String::new(),
             address_focus_req: false,
@@ -459,14 +506,20 @@ impl OpenSoundApp {
             sidebar_drew_tl: false,
         };
 
-        // Kick off ONE non-blocking async tool probe at startup (Settings & Convert open in < 1ms!)
-        app.spawn_async_tool_probe(&cc.egui_ctx);
+        // Tool probing (`spotdl --version`, etc.) is deferred until user opens Convert or Preferences -> Convert.
 
-        app.load_directory(start_dir, false, &cc.egui_ctx);
+        app.load_directory(start_dir, false, egui_ctx);
         if let Some(file) = auto_play_file {
-            app.play_path(&file, &cc.egui_ctx);
+            app.play_path(&file, egui_ctx);
         }
         app
+    }
+
+    fn ensure_tools_probed(&mut self, ctx: &egui::Context) {
+        if !self.tools_probed {
+            self.tools_probed = true;
+            self.spawn_async_tool_probe(ctx);
+        }
     }
 
     fn spawn_async_tool_probe(&self, ctx: &egui::Context) {
@@ -522,10 +575,22 @@ impl OpenSoundApp {
         });
     }
 
+    fn trim_memory_on_hide_to_tray(&mut self) {
+        self.active_cover_tex = None;
+        self.active_cover_bytes = None;
+        self.active_cover_path = None;
+        self.waveform.shrink();
+        self.waveform_needs_reload = true;
+        liquid_glass_gl::release_transient_gpu_memory();
+        glass::trim_process_working_set();
+    }
+
     fn request_close_or_tray(&mut self, ctx: &egui::Context) {
         if self.cfg.close_to_tray && self.hwnd_raw != 0 {
             self.tray.ensure_installed(self.hwnd_raw);
             tray::hide_window_to_tray(self.hwnd_raw);
+            self.hidden_trimmed = true;
+            self.trim_memory_on_hide_to_tray();
         } else {
             self.force_quit(ctx);
         }
@@ -539,9 +604,27 @@ impl OpenSoundApp {
         ctx.send_viewport_cmd(ViewportCommand::Close);
     }
 
-    fn refresh_wallpaper_if_needed(&mut self) {
+    fn refresh_wallpaper_if_needed(&mut self, ctx: &egui::Context) {
         if !self.cfg.liquid_glass {
             return;
+        }
+        // Drain completed background wallpaper decode first.
+        if let Some(rx) = self.wp_load_rx.take() {
+            match rx.try_recv() {
+                Ok(Some(wp)) => {
+                    let wp: Arc<DecodedWallpaper> = Arc::new(wp);
+                    self.wallpaper_sig = Some(wp.signature.clone());
+                    self.wallpaper_avg_srgb = Some(wp.avg_srgb);
+                    self.wp_loading_sig = None;
+                    liquid_glass_gl::set_wallpaper(wp);
+                }
+                Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.wp_loading_sig = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.wp_load_rx = Some(rx);
+                }
+            }
         }
         let dirty = glass::take_wallpaper_dirty();
         if !dirty
@@ -554,26 +637,75 @@ impl OpenSoundApp {
         let Some(sig) = glass::current_wallpaper_signature() else {
             return;
         };
-        if self.wallpaper_sig.as_ref() == Some(&sig) {
+        if self.wallpaper_sig.as_ref() == Some(&sig)
+            || self.wp_loading_sig.as_ref() == Some(&sig)
+        {
             return;
         }
-        if let Some(wp) = glass::load_wallpaper_rgba(sig) {
-            let wp: Arc<DecodedWallpaper> = Arc::new(wp);
-            self.wallpaper_sig = Some(wp.signature.clone());
-            self.wallpaper_avg_srgb = Some(wp.avg_srgb);
-            liquid_glass_gl::set_wallpaper(wp);
+        self.wp_loading_sig = Some(sig.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.wp_load_rx = Some(rx);
+        let ctx = ctx.clone();
+        thread::Builder::new()
+            .name("opensound-wallpaper-load".into())
+            .spawn(move || {
+                let res = glass::load_wallpaper_rgba(sig);
+                let _ = tx.send(res);
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    fn refresh_active_track_idx(&mut self, path: Option<&Path>) {
+        self.cached_active_track_idx = path.and_then(|p| {
+            let p_str = p.to_string_lossy();
+            self.tracks
+                .iter()
+                .position(|tr| tr.path.to_string_lossy().eq_ignore_ascii_case(&p_str))
+        });
+    }
+
+    fn update_tray_tooltip_cached(&mut self, path: Option<&Path>, playing: bool) {
+        let state_matches = match self.cached_tooltip_state.as_ref() {
+            Some((cp, cp_playing)) => {
+                *cp_playing == playing
+                    && match (cp.as_deref(), path) {
+                        (Some(a), Some(b)) => a == b,
+                        (None, None) => true,
+                        _ => false,
+                    }
+            }
+            None => false,
+        };
+        if !state_matches {
+            self.cached_tray_tooltip = tray::format_tray_tooltip(path, playing);
+            self.cached_tooltip_state = Some((path.map(Path::to_path_buf), playing));
+            self.tray.update_tooltip(&self.cached_tray_tooltip);
         }
     }
 
     fn active_track_tags(&mut self, path: &Path) -> TrackTags {
-        if let Some(tr) = self.tracks.iter().find(|tr| {
+        if let Some(idx) = self.cached_active_track_idx {
+            if let Some(tr) = self.tracks.get(idx) {
+                if tr.probed
+                    && tr
+                        .path
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&path.to_string_lossy())
+                {
+                    return tr.tags.clone();
+                }
+            }
+        }
+        if let Some(idx) = self.tracks.iter().position(|tr| {
             tr.probed
                 && tr
                     .path
                     .to_string_lossy()
                     .eq_ignore_ascii_case(&path.to_string_lossy())
         }) {
-            return tr.tags.clone();
+            self.cached_active_track_idx = Some(idx);
+            return self.tracks[idx].tags.clone();
         }
         let cache_hit = self.active_rpc_tags_cache.as_ref().is_some_and(|(cp, _)| {
             cp.to_string_lossy()
@@ -589,54 +721,105 @@ impl OpenSoundApp {
             .unwrap_or_default()
     }
 
-    fn refresh_active_cover(&mut self, path: Option<&Path>, ctx: &egui::Context) {
+    fn refresh_active_cover(
+        &mut self,
+        path: Option<&Path>,
+        ctx: &egui::Context,
+        want_tex: bool,
+    ) {
         let same = match (self.active_cover_path.as_deref(), path) {
             (Some(a), Some(b)) => a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()),
             (None, None) => true,
             _ => false,
         };
         if same {
+            if !want_tex {
+                self.active_cover_tex = None;
+                return;
+            }
+            if self.active_cover_tex.is_some() || path.is_none() {
+                return;
+            }
+            // Switched into Showcase/Hidden (or restored from tray) -> decode cover texture lazily.
+            if let Some(bytes) = path.and_then(tags::read_cover_art) {
+                self.active_cover_tex = decode_cover_texture(&bytes, ctx);
+            }
             return;
         }
         self.active_cover_path = path.map(Path::to_path_buf);
         self.active_cover_bytes = path.and_then(tags::read_cover_art);
-        self.active_cover_tex = self.active_cover_bytes.as_deref().and_then(|bytes| {
-            let img = image::load_from_memory(bytes).ok()?;
-            let thumb = img.thumbnail(512, 512).to_rgba8();
-            let size = [thumb.width() as usize, thumb.height() as usize];
-            let cimg = egui::ColorImage::from_rgba_unmultiplied(size, thumb.as_raw());
-            Some(ctx.load_texture("opensound_active_cover", cimg, TextureOptions::LINEAR))
-        });
+        self.active_cover_tex = if want_tex {
+            self.active_cover_bytes
+                .as_deref()
+                .and_then(|bytes| decode_cover_texture(bytes, ctx))
+        } else {
+            None
+        };
     }
 
-    fn sync_audio_playlist(&self) {
-        let vis = self.filtered_indices();
-        let list: Vec<PathBuf> = vis
-            .into_iter()
-            .filter_map(|i| self.tracks.get(i))
+    #[inline]
+    fn invalidate_rows_cache(&mut self) {
+        self.rows_cache_dirty = true;
+    }
+
+    fn ensure_rows_cache(&mut self) {
+        if !self.rows_cache_dirty {
+            return;
+        }
+        let q = self.filter_text.trim().to_ascii_lowercase();
+        self.cached_filtered_tracks.clear();
+        self.cached_filtered_subdirs.clear();
+        if q.is_empty() {
+            self.cached_filtered_tracks.extend(0..self.tracks.len());
+            self.cached_filtered_subdirs.extend(0..self.subdirs.len());
+        } else {
+            for (i, t) in self.tracks.iter().enumerate() {
+                if t.file_name.to_ascii_lowercase().contains(&q)
+                    || t.tags.title.to_ascii_lowercase().contains(&q)
+                    || t.tags.artist.to_ascii_lowercase().contains(&q)
+                    || t.tags.album.to_ascii_lowercase().contains(&q)
+                    || t.tags.bpm.to_ascii_lowercase().contains(&q)
+                    || t.tags.key.to_ascii_lowercase().contains(&q)
+                {
+                    self.cached_filtered_tracks.push(i);
+                }
+            }
+            for (i, d) in self.subdirs.iter().enumerate() {
+                if d.name.to_ascii_lowercase().contains(&q) {
+                    self.cached_filtered_subdirs.push(i);
+                }
+            }
+        }
+        self.cached_visible_rows.clear();
+        self.cached_visible_rows.reserve(
+            1 + self.cached_filtered_subdirs.len() + self.cached_filtered_tracks.len(),
+        );
+        if q.is_empty() {
+            if let Some(par) = self.cur_dir.parent() {
+                self.cached_visible_rows
+                    .push(ListRow::ParentDir(par.to_path_buf()));
+            }
+        }
+        for &s_idx in &self.cached_filtered_subdirs {
+            self.cached_visible_rows.push(ListRow::SubDir(s_idx));
+        }
+        self.cached_track_start_offset = self.cached_visible_rows.len();
+        for &t_idx in &self.cached_filtered_tracks {
+            self.cached_visible_rows.push(ListRow::Track(t_idx));
+        }
+        self.rows_cache_dirty = false;
+    }
+
+    fn sync_audio_playlist(&mut self) {
+        self.ensure_rows_cache();
+        let list: Vec<PathBuf> = self
+            .cached_filtered_tracks
+            .iter()
+            .filter_map(|&i| self.tracks.get(i))
             .map(|t| t.path.clone())
             .collect();
         let cur = self.audio.snapshot().path;
         self.audio.set_playlist(list, cur.as_deref());
-    }
-
-    fn build_visible_rows(&self) -> (Vec<ListRow>, usize) {
-        let vis_tracks = self.filtered_indices();
-        let vis_subdirs = self.filtered_subdir_indices();
-        let mut rows: Vec<ListRow> = Vec::with_capacity(1 + vis_subdirs.len() + vis_tracks.len());
-        if self.filter_text.trim().is_empty() {
-            if let Some(par) = self.cur_dir.parent() {
-                rows.push(ListRow::ParentDir(par.to_path_buf()));
-            }
-        }
-        for s_idx in &vis_subdirs {
-            rows.push(ListRow::SubDir(*s_idx));
-        }
-        let track_start_offset = rows.len();
-        for t_idx in &vis_tracks {
-            rows.push(ListRow::Track(*t_idx));
-        }
-        (rows, track_start_offset)
     }
 
     fn load_directory(&mut self, dir: PathBuf, push_hist: bool, ctx: &egui::Context) {
@@ -689,13 +872,17 @@ impl OpenSoundApp {
                         .to_string();
                     let modified = meta.modified().ok();
                     let modified_str = modified.map(format_system_time).unwrap_or_default();
+                    let size_bytes = meta.len();
                     tracks.push(TrackEntry {
                         path,
                         file_name,
-                        size_bytes: meta.len(),
+                        size_bytes,
+                        size_str: format_size(size_bytes),
                         modified,
                         modified_str,
                         duration_secs: 0.0,
+                        dur_str: "—".into(),
+                        bpm_key_str: "—".into(),
                         tags: TrackTags::default(),
                         probed: false,
                     });
@@ -705,7 +892,9 @@ impl OpenSoundApp {
         subdirs.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
         self.subdirs = subdirs;
         self.tracks = tracks;
+        self.cached_active_track_idx = None;
         self.sort_tracks();
+        self.invalidate_rows_cache();
         self.sync_audio_playlist();
 
         let gen = self.probe_gen.fetch_add(1, Ordering::SeqCst) + 1;
@@ -742,15 +931,7 @@ impl OpenSoundApp {
             })
             .ok();
 
-        if !self.tracks.is_empty() && self.audio.snapshot().path.is_none() {
-            let first = self.tracks[0].path.clone();
-            self.selected.insert(0);
-            self.anchor_row = Some(0);
-            self.last_synced_path = Some(first.clone());
-            self.audio.load_paused(first.clone(), 0.0);
-            self.waveform.request(&first, ctx);
-            self.sync_audio_playlist();
-        }
+        self.sync_audio_playlist();
     }
 
     fn navigate_back(&mut self, ctx: &egui::Context) {
@@ -778,12 +959,18 @@ impl OpenSoundApp {
             }
             std::mem::swap(&mut *g, &mut drained);
         }
+        let filtering = !self.filter_text.trim().is_empty();
         for (path, pr) in drained {
             if let Some(tr) = self.tracks.iter_mut().find(|t| t.path == path) {
                 tr.duration_secs = pr.duration_secs;
                 tr.tags = pr.tags;
                 tr.probed = true;
+                tr.refresh_dur_str();
+                tr.refresh_bpm_key_str();
             }
+        }
+        if filtering {
+            self.invalidate_rows_cache();
         }
     }
 
@@ -820,6 +1007,10 @@ impl OpenSoundApp {
                 if let Some(tr) = self.tracks.iter_mut().find(|t| t.path == msg.path) {
                     tr.tags = pr.tags;
                     tr.probed = true;
+                    tr.refresh_bpm_key_str();
+                }
+                if !self.filter_text.trim().is_empty() {
+                    self.invalidate_rows_cache();
                 }
                 let mut parts = Vec::new();
                 if let Some(b) = msg.bpm {
@@ -916,50 +1107,22 @@ impl OpenSoundApp {
             };
             if asc { ord } else { ord.reverse() }
         });
-    }
-
-    fn filtered_indices(&self) -> Vec<usize> {
-        let q = self.filter_text.trim().to_ascii_lowercase();
-        if q.is_empty() {
-            return (0..self.tracks.len()).collect();
-        }
-        self.tracks
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| {
-                t.file_name.to_ascii_lowercase().contains(&q)
-                    || t.tags.title.to_ascii_lowercase().contains(&q)
-                    || t.tags.artist.to_ascii_lowercase().contains(&q)
-                    || t.tags.album.to_ascii_lowercase().contains(&q)
-                    || t.tags.bpm.to_ascii_lowercase().contains(&q)
-                    || t.tags.key.to_ascii_lowercase().contains(&q)
-            })
-            .map(|(i, _)| i)
-            .collect()
-    }
-
-    fn filtered_subdir_indices(&self) -> Vec<usize> {
-        let q = self.filter_text.trim().to_ascii_lowercase();
-        if q.is_empty() {
-            return (0..self.subdirs.len()).collect();
-        }
-        self.subdirs
-            .iter()
-            .enumerate()
-            .filter(|(_, d)| d.name.to_ascii_lowercase().contains(&q))
-            .map(|(i, _)| i)
-            .collect()
+        self.invalidate_rows_cache();
+        let cur = self.last_synced_path.clone();
+        self.refresh_active_track_idx(cur.as_deref());
     }
 
     fn play_path(&mut self, path: &Path, ctx: &egui::Context) {
         self.last_synced_path = Some(path.to_path_buf());
+        self.refresh_active_track_idx(Some(path));
         self.audio.load_and_play(path.to_path_buf());
         self.waveform.request(path, ctx);
         self.sync_audio_playlist();
     }
 
     fn play_relative(&mut self, delta: isize, ctx: &egui::Context) {
-        if self.filtered_indices().is_empty() {
+        self.ensure_rows_cache();
+        if self.cached_filtered_tracks.is_empty() {
             return;
         }
         self.sync_audio_playlist();
@@ -1691,6 +1854,10 @@ impl OpenSoundApp {
                     if let Some(tr) = self.tracks.iter_mut().find(|t| &t.path == p) {
                         tr.tags = pr.tags;
                         tr.probed = true;
+                        tr.refresh_bpm_key_str();
+                    }
+                    if !self.filter_text.trim().is_empty() {
+                        self.invalidate_rows_cache();
                     }
                 }
                 Err(e) => last_err = Some(e),
@@ -1731,73 +1898,16 @@ impl OpenSoundApp {
                 || m.has_focus(Id::new("studio_conv_dir"))
         }) || (self.active_tab == MainTab::Convert && ctx.wants_keyboard_input())
     }
-
-    fn handle_frameless_resize(&self, ctx: &egui::Context) {
-        let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-        if is_max {
-            return;
-        }
-        let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
-            return;
-        };
-        let r = ctx.screen_rect();
-        let edge = (5.0 / ctx.zoom_factor().max(0.5)).clamp(4.0, 7.0);
-        let l = pos.x <= r.left() + edge;
-        let ri = pos.x >= r.right() - edge;
-        let t = pos.y <= r.top() + edge;
-        let b = pos.y >= r.bottom() - edge;
-        let dir = match (l, ri, t, b) {
-            (true, _, true, _) => Some((
-                egui::ResizeDirection::NorthWest,
-                egui::CursorIcon::ResizeNwSe,
-            )),
-            (_, true, true, _) => Some((
-                egui::ResizeDirection::NorthEast,
-                egui::CursorIcon::ResizeNeSw,
-            )),
-            (true, _, _, true) => Some((
-                egui::ResizeDirection::SouthWest,
-                egui::CursorIcon::ResizeNeSw,
-            )),
-            (_, true, _, true) => Some((
-                egui::ResizeDirection::SouthEast,
-                egui::CursorIcon::ResizeNwSe,
-            )),
-            (true, _, _, _) => Some((
-                egui::ResizeDirection::West,
-                egui::CursorIcon::ResizeHorizontal,
-            )),
-            (_, true, _, _) => Some((
-                egui::ResizeDirection::East,
-                egui::CursorIcon::ResizeHorizontal,
-            )),
-            (_, _, true, _) => Some((
-                egui::ResizeDirection::North,
-                egui::CursorIcon::ResizeVertical,
-            )),
-            (_, _, _, true) => Some((
-                egui::ResizeDirection::South,
-                egui::CursorIcon::ResizeVertical,
-            )),
-            _ => None,
-        };
-        if let Some((d, cur)) = dir {
-            ctx.set_cursor_icon(cur);
-            if ctx.input(|i| i.pointer.primary_pressed()) {
-                ctx.send_viewport_cmd(ViewportCommand::BeginResize(d));
-            }
-        }
-    }
 }
 
-impl eframe::App for OpenSoundApp {
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+impl crate::d3d11_backend::D3d11App for OpenSoundApp {
+    fn on_exit(&mut self) {
         self.flush_cfg_if_dirty(true);
         self.discord_rpc.shutdown();
         self.tray.remove();
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut crate::d3d11_backend::D3d11Frame<'_>) {
         let now = Instant::now();
         let dt = now
             .duration_since(self.last_frame_at)
@@ -1843,6 +1953,8 @@ impl eframe::App for OpenSoundApp {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 self.tray.ensure_installed(self.hwnd_raw);
                 tray::hide_window_to_tray(self.hwnd_raw);
+                self.hidden_trimmed = true;
+                self.trim_memory_on_hide_to_tray();
             }
         }
 
@@ -1851,7 +1963,18 @@ impl eframe::App for OpenSoundApp {
 
         // 1. One-time Win32 frameless chrome + NyanWM_NativeChrome + DWMWCP_ROUND + Tray + SMTC
         if self.hwnd_raw == 0 {
-            if let Some(h) = glass::find_main_hwnd() {
+            let hwnd_opt = {
+                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                frame
+                    .window_handle()
+                    .ok()
+                    .and_then(|wh| match wh.as_raw() {
+                        RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+                        _ => None,
+                    })
+                    .or_else(glass::find_main_hwnd)
+            };
+            if let Some(h) = hwnd_opt {
                 self.hwnd_raw = h;
                 glass::enforce_frameless_window(h);
                 glass::apply_liquid_glass(
@@ -1917,6 +2040,64 @@ impl eframe::App for OpenSoundApp {
         }
         let _ = self.smtc.drain_commands();
 
+        // Visibility gate: when minimized or hidden in tray, keep lightweight track/SMTC/Discord/tray
+        // sync running, skip vis.update() & all UI/GL work, and sleep at 500ms intervals.
+        let win_visible = glass::is_window_visible_and_unminimized(self.hwnd_raw);
+        if !win_visible {
+            if !self.hidden_trimmed {
+                self.hidden_trimmed = true;
+                self.trim_memory_on_hide_to_tray();
+            }
+            let snap = self.audio.snapshot();
+            if snap.path != self.last_synced_path {
+                self.last_synced_path = snap.path.clone();
+                self.waveform_needs_reload = true;
+            }
+            self.refresh_active_cover(snap.path.as_deref(), ctx, false);
+            self.update_tray_tooltip_cached(snap.path.as_deref(), snap.playing);
+            self.smtc
+                .update_playback_status(snap.playing, snap.path.is_some());
+            if let Some(ref p) = snap.path {
+                let embedded_tags = self.active_track_tags(p);
+                let has_proper = crate::discord_rpc::has_proper_tags(
+                    &embedded_tags.title,
+                    &embedded_tags.artist,
+                );
+                let display_title = if !embedded_tags.title.trim().is_empty() {
+                    embedded_tags.title.trim().to_string()
+                } else {
+                    p.file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("OpenSound")
+                        .to_string()
+                };
+                self.smtc.update_metadata(
+                    Some(p.as_path()),
+                    &display_title,
+                    &embedded_tags.artist,
+                    &embedded_tags.album,
+                    self.active_cover_bytes.as_deref(),
+                );
+                self.active_cover_bytes = None;
+                self.discord_rpc.update_track(RpcTrackState {
+                    path: Some(p.clone()),
+                    title: display_title,
+                    artist: embedded_tags.artist,
+                    album: embedded_tags.album,
+                    has_proper_tags: has_proper,
+                    playing: snap.playing,
+                    position_secs: snap.position_secs,
+                    duration_secs: snap.duration_secs,
+                });
+            } else {
+                self.active_cover_bytes = None;
+                self.discord_rpc.update_track(RpcTrackState::default());
+            }
+            ctx.request_repaint_after(Duration::from_millis(500));
+            return;
+        }
+        self.hidden_trimmed = false;
+
         // 2. React to live Windows / NyanWM Dark <-> Light theme changes AND guarantee
         // egui's style + Liquid Glass context menu style always stay 100% synced with `self.theme`!
         if glass::take_setting_changed() {
@@ -1938,40 +2119,51 @@ impl eframe::App for OpenSoundApp {
             self.theme.apply_to_egui(ctx);
         }
         theme::sync_glass_menu_style(ctx, &self.theme, self.cfg.liquid_glass, self.cfg.glass_opacity);
-        self.refresh_wallpaper_if_needed();
+        self.refresh_wallpaper_if_needed(ctx);
         self.drain_probe_results();
         self.drain_bg_analyze_results();
+
+        // Defer tool probing (`spotdl --version`, etc.) until Convert tab or Preferences -> Convert opens.
+        if self.active_tab == MainTab::Convert
+            || matches!(
+                self.modal,
+                ActiveModal::Settings(ref st) if st.tab == SettingsTab::MediaStudio
+            )
+        {
+            self.ensure_tools_probed(ctx);
+        }
 
         // Re-probe tools automatically when built-in installer finishes
         let inst_snap = self.tool_installer.snapshot();
         if inst_snap.completed_gen != self.last_install_gen {
             self.last_install_gen = inst_snap.completed_gen;
+            self.tools_probed = true;
             self.spawn_async_tool_probe(ctx);
             self.notify("Tool installer finished — re-checking tools…", false);
         }
 
         if self.filter_text != self.last_playlist_filter {
             self.last_playlist_filter = self.filter_text.clone();
+            self.invalidate_rows_cache();
             self.sync_audio_playlist();
         }
 
         // 3. Playback snapshot + sync UI, cover art, Tray tooltip & Windows SMTC!
         let snap = self.audio.snapshot();
+        self.has_active_track = snap.path.is_some();
         if snap.last_error != self.last_audio_err {
             self.last_audio_err = snap.last_error.clone();
             if let Some(ref err) = self.last_audio_err {
                 self.notify(format!("Playback error: {err}"), true);
             }
         }
-        if snap.path != self.last_synced_path {
+        if snap.path != self.last_synced_path || self.waveform_needs_reload {
             self.last_synced_path = snap.path.clone();
+            self.waveform_needs_reload = false;
+            self.refresh_active_track_idx(snap.path.as_deref());
             if let Some(ref p) = snap.path {
                 self.waveform.request(p, ctx);
-                if let Some(idx) = self.tracks.iter().position(|t| {
-                    t.path
-                        .to_string_lossy()
-                        .eq_ignore_ascii_case(&p.to_string_lossy())
-                }) {
+                if let Some(idx) = self.cached_active_track_idx {
                     self.selected.clear();
                     self.selected_folders.clear();
                     self.selected.insert(idx);
@@ -1979,11 +2171,42 @@ impl eframe::App for OpenSoundApp {
                 }
             }
         }
-        self.refresh_active_cover(snap.path.as_deref(), ctx);
+
+        // Compute effective visualizer position BEFORE vis.update() and cover decode so both skip cleanly.
+        {
+            let screen_sz = ctx.screen_rect().size();
+            let narrow = screen_sz.x < 680.0;
+            let sb_open = if narrow {
+                self.sidebar_narrow_override
+            } else {
+                self.cfg.sidebar_open
+            };
+            let sb_w = if sb_open {
+                safe_sidebar_width(self.cfg.sidebar_width, screen_sz.x)
+            } else {
+                0.0
+            };
+            let est_pane_w = (screen_sz.x - sb_w).max(1.0);
+            let (eff_pos, is_auto_compact) = compute_effective_visualizer_position(
+                self.cfg.visualizer_position,
+                self.cfg.visualizer_stack.len(),
+                est_pane_w,
+                screen_sz.y,
+                self.auto_compact_active,
+            );
+            self.effective_vis_pos = eff_pos;
+            self.auto_compact_active = is_auto_compact;
+        }
+        let want_cover_tex = self.active_tab == MainTab::Music
+            && self.has_active_track
+            && matches!(
+                self.effective_vis_pos,
+                VisualizerPosition::Showcase | VisualizerPosition::Hidden
+            );
+        self.refresh_active_cover(snap.path.as_deref(), ctx, want_cover_tex);
 
         // Update Tray tooltip & SMTC live metadata + status
-        self.tray
-            .update_tooltip(&tray::format_tray_tooltip(snap.path.as_deref(), snap.playing));
+        self.update_tray_tooltip_cached(snap.path.as_deref(), snap.playing);
         self.smtc
             .update_playback_status(snap.playing, snap.path.is_some());
         if let Some(ref p) = snap.path {
@@ -2006,6 +2229,7 @@ impl eframe::App for OpenSoundApp {
                 &embedded_tags.album,
                 self.active_cover_bytes.as_deref(),
             );
+            self.active_cover_bytes = None;
             self.discord_rpc.update_track(RpcTrackState {
                 path: Some(p.clone()),
                 title: display_title,
@@ -2017,22 +2241,45 @@ impl eframe::App for OpenSoundApp {
                 duration_secs: snap.duration_secs,
             });
         } else {
+            self.active_cover_bytes = None;
             self.discord_rpc.update_track(RpcTrackState::default());
         }
 
+        let live_vis_visible = self.active_tab == MainTab::Music
+            && self.has_active_track
+            && matches!(
+                self.effective_vis_pos,
+                VisualizerPosition::Top | VisualizerPosition::Bottom
+            );
+
         if snap.playing {
-            ctx.request_repaint_after(Duration::from_millis(16));
+            let pointer_on_playbar = self.last_waveform_rect.is_positive()
+                && ctx.input(|i| {
+                    i.pointer
+                        .latest_pos()
+                        .is_some_and(|p| self.last_waveform_rect.expand(6.0).contains(p))
+                });
+            let pace_ms = if self.active_tab == MainTab::Convert {
+                500
+            } else if live_vis_visible || pointer_on_playbar {
+                16
+            } else {
+                100
+            };
+            ctx.request_repaint_after(Duration::from_millis(pace_ms));
         }
 
-        // Update visualizer & Loudness/Phase metering DSP state
-        self.vis.update(
-            ctx,
-            &self.audio,
-            &snap,
-            &self.cfg.visualizer_stack,
-            self.cfg.loudness_meter_strip,
-            dt,
-        );
+        // Update visualizer & Loudness/Phase metering DSP state only when a live visualizer is shown.
+        if live_vis_visible {
+            self.vis.update(
+                ctx,
+                &self.audio,
+                &snap,
+                &self.cfg.visualizer_stack,
+                self.cfg.loudness_meter_strip,
+                dt,
+            );
+        }
 
         // Check Media Studio Downloader & Converter completion notifications
         let dl_snap = self.downloader.snapshot();
@@ -2347,9 +2594,10 @@ impl eframe::App for OpenSoundApp {
                     self.copy_selected_files_to_clipboard(true);
                 } else if win_sc.select_all || egui_sel_all {
                     // Select EVERY visible track (and visible folders) reliably!
-                    self.selected = self.filtered_indices().into_iter().collect();
+                    self.ensure_rows_cache();
+                    self.selected = self.cached_filtered_tracks.iter().copied().collect();
                     self.selected_folders.clear();
-                    for si in self.filtered_subdir_indices() {
+                    for &si in &self.cached_filtered_subdirs {
                         if let Some(sd) = self.subdirs.get(si) {
                             self.selected_folders.insert(sd.path.clone());
                         }
@@ -2426,7 +2674,8 @@ impl eframe::App for OpenSoundApp {
                                     }
                                 }
                             } else if up || down {
-                                let (rows, _) = self.build_visible_rows();
+                                self.ensure_rows_cache();
+                                let rows = &self.cached_visible_rows;
                                 if !rows.is_empty() {
                                     let cur = self.focused_list_row.or_else(|| {
                                         if let Some(f) = self.selected_folders.iter().next() {
@@ -2499,8 +2748,6 @@ impl eframe::App for OpenSoundApp {
                 }
             }
         }
-
-        self.handle_frameless_resize(ctx);
 
         // 6. Collect native Win32 HTCAPTION drag zones for this frame
         let mut drag_zones = DragHitZones::default();
@@ -2600,91 +2847,98 @@ impl eframe::App for OpenSoundApp {
                             &to_phys,
                         );
 
-                        match eff_pos {
-                            VisualizerPosition::Top => {
-                                // B. Track Title Header (clock inside visualizer)
-                                self.render_track_header(ui, &t, &snap, &mut drag_zones, &to_phys);
-                                // C. Stacked Visualizers + Loudness & Phase Meter
-                                self.render_visualizer_block(ui, &t, &snap);
-                                // D. Clean Apple Liquid Glass Transport Bar
-                                self.render_transport_bar(ui, &t, &snap);
-                                // E. Responsive File List (extends to bottom behind floating pills!)
-                                self.render_file_list(ui, &t, canvas_bg, &snap, 0.0);
-                            }
-                            VisualizerPosition::Bottom => {
-                                // File List fills top; reserve `dock_h + 6.0` so CentralPanel's
-                                // default item_spacing.y NEVER pushes `dock_r` below `bottom - 8.0`!
-                                let stack_h = visualizers::stack_total_height(
-                                    self.cfg.visualizer_stack.len(),
-                                );
-                                let single_row = (ui.available_width() - 20.0) >= 820.0;
-                                let transport_h = if single_row { 30.0 } else { 64.0 };
-                                let dock_h = 36.0 + 2.0 + stack_h + 7.0 + transport_h + 8.0;
-                                self.render_file_list(ui, &t, canvas_bg, &snap, dock_h + 6.0);
+                        if !self.has_active_track {
+                            self.last_waveform_rect = Rect::NOTHING;
+                            self.render_file_list(ui, &t, canvas_bg, &snap, 0.0);
+                        } else {
+                            match eff_pos {
+                                VisualizerPosition::Top => {
+                                    // B. Track Title Header (clock inside visualizer)
+                                    self.render_track_header(ui, &t, &snap, &mut drag_zones, &to_phys);
+                                    // C. Stacked Visualizers + Loudness & Phase Meter
+                                    self.render_visualizer_block(ui, &t, &snap);
+                                    // D. Clean Apple Liquid Glass Transport Bar
+                                    self.render_transport_bar(ui, &t, &snap);
+                                    // E. Responsive File List (extends to bottom behind floating pills!)
+                                    self.render_file_list(ui, &t, canvas_bg, &snap, 0.0);
+                                }
+                                VisualizerPosition::Bottom => {
+                                    // File List fills top; reserve `dock_h + 6.0` so CentralPanel's
+                                    // default item_spacing.y NEVER pushes `dock_r` below `bottom - 8.0`!
+                                    let stack_h = visualizers::stack_total_height(
+                                        self.cfg.visualizer_stack.len(),
+                                    );
+                                    let single_row = (ui.available_width() - 20.0) >= 820.0;
+                                    let transport_h = if single_row { 30.0 } else { 64.0 };
+                                    let dock_h = 36.0 + 2.0 + stack_h + 7.0 + transport_h + 8.0;
+                                    self.render_file_list(ui, &t, canvas_bg, &snap, dock_h + 6.0);
 
-                                let dock_top = (ui.max_rect().bottom() - dock_h)
-                                    .max(ui.max_rect().top() + 80.0);
-                                let dock_r = Rect::from_min_max(
-                                    Pos2::new(ui.max_rect().left(), dock_top),
-                                    ui.max_rect().max,
-                                );
-                                ui.painter().rect_filled(dock_r, CornerRadius::ZERO, canvas_bg);
-                                ui.painter().line_segment(
-                                    [
-                                        Pos2::new(dock_r.left() + 10.0, dock_r.top()),
-                                        Pos2::new(dock_r.right() - 10.0, dock_r.top()),
-                                    ],
-                                    Stroke::new(1.0, t.border.gamma_multiply(0.65)),
-                                );
-                                let mut dock_ui = ui.new_child(
-                                    egui::UiBuilder::new()
-                                        .max_rect(dock_r)
-                                        .layout(Layout::top_down(Align::Min)),
-                                );
-                                dock_ui.spacing_mut().item_spacing.y = 0.0;
-                                self.render_track_header(
-                                    &mut dock_ui,
-                                    &t,
-                                    &snap,
-                                    &mut drag_zones,
-                                    &to_phys,
-                                );
-                                self.render_visualizer_block(&mut dock_ui, &t, &snap);
-                                dock_ui.add_space(7.0);
-                                egui::Frame::new()
-                                    .inner_margin(Margin {
-                                        left: 10,
-                                        right: 10,
-                                        top: 0,
-                                        bottom: 0,
-                                    })
-                                    .show(&mut dock_ui, |ui| {
-                                        ui.spacing_mut().item_spacing.y = 0.0;
-                                        self.render_transport_controls_inner(
-                                            ui,
-                                            &t,
-                                            &snap,
-                                            820.0,
-                                            "main",
-                                        );
-                                    });
-                            }
-                            VisualizerPosition::Showcase => {
-                                // Big Cover Now-Playing Showcase above File List (non-compact!)
-                                self.render_big_cover_showcase(
-                                    ui,
-                                    &t,
-                                    &snap,
-                                    &mut drag_zones,
-                                    &to_phys,
-                                );
-                                self.render_file_list(ui, &t, canvas_bg, &snap, 0.0);
-                            }
-                            VisualizerPosition::Hidden => {
-                                // Full-height File List + Compact Playbar aligned flush with sidebar!
-                                let playbar_reserve = 70.0;
-                                self.render_file_list(ui, &t, canvas_bg, &snap, playbar_reserve);
-                                self.render_compact_playbar(ui, &t, &snap);
+                                    let pane = self.main_pane_rect;
+                                    let dock_top = (pane.bottom() - dock_h)
+                                        .max(pane.top() + 80.0);
+                                    let dock_r = Rect::from_min_max(
+                                        Pos2::new(pane.left(), dock_top),
+                                        pane.max,
+                                    );
+                                    ui.painter().rect_filled(dock_r, CornerRadius::ZERO, canvas_bg);
+                                    ui.painter().line_segment(
+                                        [
+                                            Pos2::new(dock_r.left() + 10.0, dock_r.top()),
+                                            Pos2::new(dock_r.right() - 10.0, dock_r.top()),
+                                        ],
+                                        Stroke::new(1.0, t.border.gamma_multiply(0.65)),
+                                    );
+                                    let mut dock_ui = ui.new_child(
+                                        egui::UiBuilder::new()
+                                            .max_rect(dock_r)
+                                            .layout(Layout::top_down(Align::Min)),
+                                    );
+                                    dock_ui.spacing_mut().item_spacing.y = 0.0;
+                                    self.render_track_header(
+                                        &mut dock_ui,
+                                        &t,
+                                        &snap,
+                                        &mut drag_zones,
+                                        &to_phys,
+                                    );
+                                    self.render_visualizer_block(&mut dock_ui, &t, &snap);
+                                    dock_ui.add_space(7.0);
+                                    egui::Frame::new()
+                                        .inner_margin(Margin {
+                                            left: 10,
+                                            right: 10,
+                                            top: 0,
+                                            bottom: 0,
+                                        })
+                                        .show(&mut dock_ui, |ui| {
+                                            ui.spacing_mut().item_spacing.y = 0.0;
+                                            self.render_transport_controls_inner(
+                                                ui,
+                                                &t,
+                                                &snap,
+                                                820.0,
+                                                "main",
+                                                Some(canvas_bg),
+                                            );
+                                        });
+                                }
+                                VisualizerPosition::Showcase => {
+                                    // Big Cover Now-Playing Showcase above File List (non-compact!)
+                                    self.render_big_cover_showcase(
+                                        ui,
+                                        &t,
+                                        &snap,
+                                        &mut drag_zones,
+                                        &to_phys,
+                                    );
+                                    self.render_file_list(ui, &t, canvas_bg, &snap, 0.0);
+                                }
+                                VisualizerPosition::Hidden => {
+                                    // Full-height File List + Compact Playbar aligned flush with sidebar!
+                                    let playbar_reserve = 72.0;
+                                    self.render_file_list(ui, &t, canvas_bg, &snap, playbar_reserve);
+                                    self.render_compact_playbar(ui, &t, &snap);
+                                }
                             }
                         }
                     }
@@ -2747,7 +3001,10 @@ impl eframe::App for OpenSoundApp {
             self.notify("Installed Apple SF Pro fonts.", false);
         }
         if modal_open {
-            if matches!(self.modal, ActiveModal::Settings(_)) {
+            if matches!(
+                self.modal,
+                ActiveModal::Settings(ref st) if st.tab == SettingsTab::Integrations
+            ) {
                 ctx.request_repaint_after(Duration::from_millis(500));
             }
             let tools = self.current_tool_status();
@@ -2807,6 +3064,10 @@ impl eframe::App for OpenSoundApp {
                             let pr = tags::probe_file(p);
                             if let Some(tr) = self.tracks.iter_mut().find(|x| &x.path == p) {
                                 tr.tags = pr.tags;
+                                tr.refresh_bpm_key_str();
+                            }
+                            if !self.filter_text.trim().is_empty() {
+                                self.invalidate_rows_cache();
                             }
                         }
                     }
@@ -3123,12 +3384,12 @@ impl OpenSoundApp {
                         );
                         ui.add_space(2.0);
 
-                        let pinned = self.cfg.pinned_folders.clone();
-                        let mut bm_row_rects: Vec<(usize, Rect)> = Vec::with_capacity(pinned.len());
+                        let mut bm_row_rects: Vec<(usize, Rect)> =
+                            Vec::with_capacity(self.cfg.pinned_folders.len());
                         let bm_drag_active_before =
                             self.bookmark_drag.is_some_and(|(_, _, act)| act);
 
-                        for (idx, p) in pinned.iter().enumerate() {
+                        for (idx, p) in self.cfg.pinned_folders.iter().enumerate() {
                             let active = self.active_tab == MainTab::Music
                                 && downloader::same_dir_ci(p, &self.cur_dir);
                             let name = p
@@ -3285,7 +3546,7 @@ impl OpenSoundApp {
                             }
                         }
 
-                        // Section: Subfolders
+                        // Section: Subfolders (virtualized with ScrollArea::show_rows for large folders!)
                         if !self.subdirs.is_empty() {
                             ui.add_space(10.0);
                             ui.label(
@@ -3295,57 +3556,76 @@ impl OpenSoundApp {
                                     .color(t.secondary),
                             );
                             ui.add_space(2.0);
-                            let subs = self.subdirs.clone();
-                            for sub in subs {
-                                let (r, resp) = ui.allocate_exact_size(
-                                    Vec2::new(row_w, 25.0),
-                                    egui::Sense::click(),
-                                );
-                                scroll_excl_rects.push(r);
-                                self.drop_targets
-                                    .push((r, sub.path.clone(), sub.name.clone()));
-                                if resp.hovered() {
-                                    theme::paint_squircle_filled(ui.painter(), r, 6.5, hov_fill);
-                                }
-                                let ic_r = Rect::from_min_size(
-                                    Pos2::new(r.left() + 8.0, r.center().y - 7.5),
-                                    Vec2::splat(15.0),
-                                );
-                                theme::draw_sf(
-                                    ui.painter(),
-                                    SfSymbol::Folder,
-                                    ic_r,
-                                    15.0,
-                                    mono_ic.gamma_multiply(0.85),
-                                );
-                                let tr = Rect::from_min_max(
-                                    Pos2::new(ic_r.right() + 7.0, r.top()),
-                                    Pos2::new(r.right() - 6.0, r.bottom()),
-                                );
-                                paint_clipped_text(
-                                    ui.painter(),
-                                    tr,
-                                    &sub.name,
-                                    FontId::proportional(12.5),
-                                    t.text,
-                                    Align::Min,
-                                );
-                                if resp.clicked() {
-                                    self.active_tab = MainTab::Music;
-                                    self.focus_region = FocusRegion::Explorer;
-                                    nav_dir = Some(sub.path.clone());
-                                }
-                                theme::glass_context_menu(&resp, |ui| {
-                                    if ui.button("Pin to Libraries").clicked() {
-                                        self.cfg.pin_folder(&sub.path);
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Open in OpenExplorer").clicked() {
-                                        open_in_oe = Some(sub.path.clone());
-                                        ui.close_menu();
+                            let sub_row_h = 25.0f32;
+                            let sub_count = self.subdirs.len();
+                            let sub_max_h = (sub_count as f32 * (sub_row_h + 2.0))
+                                .min((panel_r.height() * 0.45).max(160.0));
+                            egui::ScrollArea::vertical()
+                                .id_salt("os_sb_subdirs_scroll")
+                                .max_height(sub_max_h)
+                                .scroll_bar_visibility(
+                                    egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                                )
+                                .auto_shrink([false, true])
+                                .show_rows(ui, sub_row_h, sub_count, |ui, range| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    for sub_i in range {
+                                        let sub = &self.subdirs[sub_i];
+                                        let (r, resp) = ui.allocate_exact_size(
+                                            Vec2::new(row_w, sub_row_h),
+                                            egui::Sense::click(),
+                                        );
+                                        scroll_excl_rects.push(r);
+                                        self.drop_targets
+                                            .push((r, sub.path.clone(), sub.name.clone()));
+                                        if resp.hovered() {
+                                            theme::paint_squircle_filled(
+                                                ui.painter(),
+                                                r,
+                                                6.5,
+                                                hov_fill,
+                                            );
+                                        }
+                                        let ic_r = Rect::from_min_size(
+                                            Pos2::new(r.left() + 8.0, r.center().y - 7.5),
+                                            Vec2::splat(15.0),
+                                        );
+                                        theme::draw_sf(
+                                            ui.painter(),
+                                            SfSymbol::Folder,
+                                            ic_r,
+                                            15.0,
+                                            mono_ic.gamma_multiply(0.85),
+                                        );
+                                        let tr = Rect::from_min_max(
+                                            Pos2::new(ic_r.right() + 7.0, r.top()),
+                                            Pos2::new(r.right() - 6.0, r.bottom()),
+                                        );
+                                        paint_clipped_text(
+                                            ui.painter(),
+                                            tr,
+                                            &sub.name,
+                                            FontId::proportional(12.5),
+                                            t.text,
+                                            Align::Min,
+                                        );
+                                        if resp.clicked() {
+                                            self.active_tab = MainTab::Music;
+                                            self.focus_region = FocusRegion::Explorer;
+                                            nav_dir = Some(sub.path.clone());
+                                        }
+                                        theme::glass_context_menu(&resp, |ui| {
+                                            if ui.button("Pin to Libraries").clicked() {
+                                                self.cfg.pin_folder(&sub.path);
+                                                ui.close_menu();
+                                            }
+                                            if ui.button("Open in OpenExplorer").clicked() {
+                                                open_in_oe = Some(sub.path.clone());
+                                                ui.close_menu();
+                                            }
+                                        });
                                     }
                                 });
-                            }
                         }
 
                         // Section: Drives
@@ -3357,7 +3637,7 @@ impl OpenSoundApp {
                                 .color(t.secondary),
                         );
                         ui.add_space(2.0);
-                        for drv in self.drives.clone() {
+                        for drv in &self.drives {
                             let lbl = drv.display().to_string();
                             let (r, resp) = ui.allocate_exact_size(
                                 Vec2::new(row_w, 25.0),
@@ -3389,7 +3669,7 @@ impl OpenSoundApp {
                             if resp.clicked() {
                                 self.active_tab = MainTab::Music;
                                 self.focus_region = FocusRegion::Explorer;
-                                nav_dir = Some(drv);
+                                nav_dir = Some(drv.clone());
                             }
                         }
                     });
@@ -4077,7 +4357,7 @@ impl OpenSoundApp {
             };
             (title, aa)
         } else {
-            ("OpenSound — Ready".to_string(), String::new())
+            (String::new(), String::new())
         };
         let tech_str = snap.tech.resonic_summary();
         let sub_str = match (artist_album.is_empty(), tech_str.is_empty()) {
@@ -4124,8 +4404,8 @@ impl OpenSoundApp {
         let outcome = visualizers::render_visualizer_and_meter(
             ui,
             &mut self.cfg,
-            &self.vis,
-            wf_opt.as_ref(),
+            &mut self.vis,
+            wf_opt.as_deref(),
             snap,
             t,
             self.focus_region == FocusRegion::Playbar,
@@ -4151,11 +4431,12 @@ impl OpenSoundApp {
     /// `[ |<  ▶  ■  >| ]`, `[ Auto | Loop | Shuffle ]` (+ optional `A-B` / `Mono` in Settings),
     /// sleek `Filter…` pill, linear Tahoe Volume Pill, and `[ Tag | ⚙ ]`.
     fn render_transport_bar(&mut self, ui: &mut Ui, t: &TahoeTheme, snap: &PlaybackSnapshot) {
+        let canvas_bg = t.canvas_bg(self.cfg.liquid_glass, self.wallpaper_avg_srgb);
         ui.add_space(5.0);
         egui::Frame::new()
             .inner_margin(Margin::symmetric(10, 2))
             .show(ui, |ui| {
-                self.render_transport_controls_inner(ui, t, snap, 820.0, "main");
+                self.render_transport_controls_inner(ui, t, snap, 820.0, "main", Some(canvas_bg));
             });
     }
 
@@ -4168,6 +4449,7 @@ impl OpenSoundApp {
         snap: &PlaybackSnapshot,
         single_row_min_w: f32,
         id_salt: &str,
+        solid_bg: Option<Color32>,
     ) {
         let ctx = ui.ctx().clone();
         let pane_w = ui.available_width();
@@ -4205,10 +4487,14 @@ impl OpenSoundApp {
                 let pill_h = 30.0f32;
                 let pill_w = 122.0f32;
                 let (pr, _) = ui.allocate_exact_size(Vec2::new(pill_w, pill_h), egui::Sense::hover());
+                let pill_params = match solid_bg {
+                    Some(bg) => GlassDrawParams::pill_solid(pill_h * 0.5, t.dark, glass_op, t.surface, bg),
+                    None => GlassDrawParams::pill(pill_h * 0.5, t.dark, glass_op, t.surface),
+                };
                 theme::paint_liquid_glass_panel(
                     ui.painter(),
                     pr,
-                    GlassDrawParams::pill(pill_h * 0.5, t.dark, glass_op, t.surface),
+                    pill_params,
                     t.border.gamma_multiply(0.80),
                     glass_on,
                 );
@@ -4357,10 +4643,14 @@ impl OpenSoundApp {
             let sum_w: f32 = segs.iter().map(|s| s.1).sum();
             let pill_w = sum_w + (segs.len().saturating_sub(1)) as f32 * 4.0 + 10.0;
             let (pr, _) = ui.allocate_exact_size(Vec2::new(pill_w, pill_h), egui::Sense::hover());
+            let pill_params = match solid_bg {
+                Some(bg) => GlassDrawParams::pill_solid(pill_h * 0.5, t.dark, glass_op, t.surface, bg),
+                None => GlassDrawParams::pill(pill_h * 0.5, t.dark, glass_op, t.surface),
+            };
             theme::paint_liquid_glass_panel(
                 ui.painter(),
                 pr,
-                GlassDrawParams::pill(pill_h * 0.5, t.dark, glass_op, t.surface),
+                pill_params,
                 t.border.gamma_multiply(0.80),
                 glass_on,
             );
@@ -4455,10 +4745,14 @@ impl OpenSoundApp {
             let pill_h = 30.0f32;
             let pill_w = 64.0f32;
             let (pr, _) = ui.allocate_exact_size(Vec2::new(pill_w, pill_h), egui::Sense::hover());
+            let pill_params = match solid_bg {
+                Some(bg) => GlassDrawParams::pill_solid(pill_h * 0.5, t.dark, glass_op, t.surface, bg),
+                None => GlassDrawParams::pill(pill_h * 0.5, t.dark, glass_op, t.surface),
+            };
             theme::paint_liquid_glass_panel(
                 ui.painter(),
                 pr,
-                GlassDrawParams::pill(pill_h * 0.5, t.dark, glass_op, t.surface),
+                pill_params,
                 t.border.gamma_multiply(0.80),
                 glass_on,
             );
@@ -4512,10 +4806,14 @@ impl OpenSoundApp {
             let (fr, _) =
                 ui.allocate_exact_size(Vec2::new(safe_w, 30.0), egui::Sense::hover());
             let f_focused = ctx.memory(|m| m.has_focus(Id::new("os_filter_edit")));
+            let pill_params = match solid_bg {
+                Some(bg) => GlassDrawParams::pill_solid(15.0, t.dark, glass_op, t.surface, bg),
+                None => GlassDrawParams::pill(15.0, t.dark, glass_op, t.surface),
+            };
             theme::paint_liquid_glass_panel(
                 ui.painter(),
                 fr,
-                GlassDrawParams::pill(15.0, t.dark, glass_op, t.surface),
+                pill_params,
                 t.border.gamma_multiply(0.80),
                 glass_on,
             );
@@ -4598,7 +4896,8 @@ impl OpenSoundApp {
                 } else if enter || down {
                     resp.surrender_focus();
                     app.focus_region = FocusRegion::Explorer;
-                    if let Some(&first_idx) = app.filtered_indices().first() {
+                    app.ensure_rows_cache();
+                    if let Some(&first_idx) = app.cached_filtered_tracks.first() {
                         app.selected.clear();
                         app.selected_folders.clear();
                         app.selected.insert(first_idx);
@@ -4966,7 +5265,7 @@ impl OpenSoundApp {
                 .as_ref()
                 .and_then(|p| p.file_stem())
                 .and_then(|s| s.to_str())
-                .unwrap_or("OpenSound — Ready")
+                .unwrap_or("")
                 .to_string()
         };
 
@@ -5225,7 +5524,7 @@ impl OpenSoundApp {
                 .max_rect(transport_r)
                 .layout(Layout::top_down(Align::Min)),
         );
-        self.render_transport_controls_inner(&mut tchild, t, snap, 610.0, "showcase");
+        self.render_transport_controls_inner(&mut tchild, t, snap, 610.0, "showcase", None);
 
         if open_tags {
             self.open_tag_editor(&ctx);
@@ -5241,16 +5540,7 @@ impl OpenSoundApp {
     /// and right-click context menu to switch back to Top / Bottom visualizer anytime!
     fn render_compact_playbar(&mut self, ui: &mut Ui, t: &TahoeTheme, snap: &PlaybackSnapshot) {
         let ctx = ui.ctx().clone();
-        let pad_x = 10.0;
-        let bar_h = 58.0;
-        let (slot_r, _) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), bar_h + 12.0), egui::Sense::hover());
-        let card_bottom = ui.max_rect().bottom() - 8.0;
-        let card_top = (card_bottom - bar_h).max(slot_r.top() + 2.0);
-        let card_r = Rect::from_min_max(
-            Pos2::new(slot_r.left() + pad_x, card_top),
-            Pos2::new((slot_r.right() - pad_x).max(slot_r.left() + 240.0), card_bottom),
-        );
+        let card_r = compact_playbar_rect(self.main_pane_rect);
         self.last_waveform_rect = card_r;
 
         theme::paint_liquid_glass_panel(
@@ -5381,14 +5671,11 @@ impl OpenSoundApp {
                 (false, false) => format!("{artist} · {tech}"),
                 (false, true) => artist.to_string(),
                 (true, false) => tech,
-                (true, true) => "Right-click to show visualizer".to_string(),
+                (true, true) => String::new(),
             };
             (title, s)
         } else {
-            (
-                "OpenSound — Ready".to_string(),
-                "Right-click to show visualizer".to_string(),
-            )
+            (String::new(), String::new())
         };
         paint_clipped_text(
             child.painter(),
@@ -5577,8 +5864,10 @@ impl OpenSoundApp {
         bottom_reserve_px: f32,
     ) {
         let ctx = ui.ctx().clone();
-        let vis_tracks = self.filtered_indices();
-        let (rows, track_start_offset) = self.build_visible_rows();
+        self.ensure_rows_cache();
+        let vis_tracks = std::mem::take(&mut self.cached_filtered_tracks);
+        let rows = std::mem::take(&mut self.cached_visible_rows);
+        let track_start_offset = self.cached_track_start_offset;
         let playing_path = snap.path.clone();
 
         let zoom = self.cfg.content_zoom.clamp(0.75, 1.60);
@@ -6281,7 +6570,7 @@ impl OpenSoundApp {
                                         Pos2::new(x, r.top()),
                                         Vec2::new(col_size - 6.0, row_h),
                                     ),
-                                    &format_size(tr.size_bytes),
+                                    &tr.size_str,
                                     FontId::proportional(meta_font_sz),
                                     sub_col,
                                     Align::Max,
@@ -6289,18 +6578,13 @@ impl OpenSoundApp {
                                 x += col_size;
                             }
 
-                            let dur_s = if tr.duration_secs > 0.0 {
-                                format_duration_tenths(tr.duration_secs)
-                            } else {
-                                "—".into()
-                            };
                             paint_clipped_text(
                                 ui.painter(),
                                 Rect::from_min_size(
                                     Pos2::new(x, r.top()),
                                     Vec2::new(col_dur - 6.0, row_h),
                                 ),
-                                &dur_s,
+                                &tr.dur_str,
                                 FontId::proportional(meta_font_sz),
                                 sub_col,
                                 Align::Max,
@@ -6679,13 +6963,12 @@ impl OpenSoundApp {
                                         }
                                     }
                                 } else {
-                                    let bk = format_bpm_key(&tr.tags.bpm, &tr.tags.key);
                                     paint_clipped_text(
                                         ui.painter(),
                                         bk_r,
-                                        &bk,
+                                        &tr.bpm_key_str,
                                         FontId::proportional(meta_font_sz),
-                                        if bk == "—" { t.disabled } else { sub_col },
+                                        if tr.bpm_key_str == "—" { t.disabled } else { sub_col },
                                         Align::Max,
                                     );
                                 }
@@ -6972,6 +7255,11 @@ impl OpenSoundApp {
         );
 
         self.drop_targets.extend(row_drop_targets);
+        // Put cached vectors back before post-loop actions (which may set rows_cache_dirty = true).
+        if !self.rows_cache_dirty {
+            self.cached_filtered_tracks = vis_tracks;
+            self.cached_visible_rows = rows;
+        }
         if let Some((origin, paths, threshold)) = start_drag {
             self.begin_pending_drag(origin, paths, threshold);
         }
@@ -7037,16 +7325,19 @@ impl OpenSoundApp {
         let glass_op = self.cfg.glass_opacity;
         let pill_h = 32.0f32;
         let side_inset = 10.0f32;
-        // Align 0px flush with left sidebar bottom (`bottom - 8.0`) in Top & Showcase modes!
-        let bot_inset = if matches!(
-            self.effective_vis_pos,
-            VisualizerPosition::Bottom | VisualizerPosition::Hidden
-        ) {
-            10.0f32
+        // Align 0px flush with left sidebar bottom (`bottom - 8.0`) when no bottom player is shown!
+        let show_bottom_player = self.has_active_track
+            && matches!(
+                self.effective_vis_pos,
+                VisualizerPosition::Bottom | VisualizerPosition::Hidden
+            );
+        let bot_inset = if show_bottom_player { 10.0f32 } else { 8.0f32 };
+        let base_r_bottom = if !show_bottom_player && self.main_pane_rect.is_positive() {
+            self.main_pane_rect.bottom()
         } else {
-            8.0f32
+            base_r.bottom()
         };
-        let footer_y = base_r.bottom() - pill_h - bot_inset;
+        let footer_y = base_r_bottom - pill_h - bot_inset;
         let area_pos = Pos2::new(base_r.left() + side_inset, footer_y);
         let area_w = (base_r.width() - side_inset * 2.0).max(160.0);
 
@@ -7141,8 +7432,9 @@ impl OpenSoundApp {
                         );
                     }
 
-                    // Optional centered floating Filter pill in Compact Playbar mode (manual or auto-compact)
-                    let show_hidden_filter = self.effective_vis_pos == VisualizerPosition::Hidden
+                    // Optional centered floating Filter pill when player is hidden or in Compact Playbar mode
+                    let show_hidden_filter = (!self.has_active_track
+                        || self.effective_vis_pos == VisualizerPosition::Hidden)
                         && (!self.filter_text.is_empty()
                             || self.focus_filter_req != FilterFocusReq::None);
                     let mut filter_play_first: Option<PathBuf> = None;
@@ -7246,7 +7538,8 @@ impl OpenSoundApp {
                                 } else if enter || down {
                                     resp.surrender_focus();
                                     self.focus_region = FocusRegion::Explorer;
-                                    if let Some(&first_idx) = self.filtered_indices().first() {
+                                    self.ensure_rows_cache();
+                                    if let Some(&first_idx) = self.cached_filtered_tracks.first() {
                                         self.selected.clear();
                                         self.selected_folders.clear();
                                         self.selected.insert(first_idx);
@@ -7587,6 +7880,14 @@ fn format_bpm_key(bpm: &str, key: &str) -> String {
     }
 }
 
+fn decode_cover_texture(bytes: &[u8], ctx: &egui::Context) -> Option<TextureHandle> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let thumb = img.thumbnail(512, 512).to_rgba8();
+    let size = [thumb.width() as usize, thumb.height() as usize];
+    let cimg = egui::ColorImage::from_rgba_unmultiplied(size, thumb.as_raw());
+    Some(ctx.load_texture("opensound_active_cover", cimg, TextureOptions::LINEAR))
+}
+
 fn paint_clipped_text(
     p: &egui::Painter,
     rect: Rect,
@@ -7598,46 +7899,29 @@ fn paint_clipped_text(
     if !rect.is_positive() {
         return;
     }
-    let galley = p.layout_no_wrap(text.to_string(), font.clone(), color);
-    if galley.size().x <= rect.width() + 0.5 || text.chars().count() <= 3 {
-        let x = match align {
-            Align::Max => (rect.right() - galley.size().x).max(rect.left()),
-            Align::Center => rect.center().x - galley.size().x * 0.5,
-            Align::Min => rect.left(),
-        };
-        p.with_clip_rect(rect).galley(
-            Pos2::new(x, rect.center().y - galley.size().y * 0.5),
-            galley,
-            Color32::TRANSPARENT,
-        );
-        return;
-    }
-
-    let chars: Vec<char> = text.chars().collect();
-    let mut lo = 0usize;
-    let mut hi = chars.len();
-    while lo < hi {
-        let mid = (lo + hi + 1) / 2;
-        let mut cand: String = chars[..mid].iter().collect();
-        cand.push('…');
-        let w = p.layout_no_wrap(cand, font.clone(), color).size().x;
-        if w <= rect.width() {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    let mut trunc: String = chars[..lo].iter().collect();
-    trunc.push('…');
-    let g = p.layout_no_wrap(trunc, font, color);
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_string(),
+        egui::text::TextFormat {
+            font_id: font,
+            color,
+            ..Default::default()
+        },
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: rect.width(),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let galley = p.layout_job(job);
     let x = match align {
-        Align::Max => (rect.right() - g.size().x).max(rect.left()),
-        Align::Center => rect.center().x - g.size().x * 0.5,
+        Align::Max => (rect.right() - galley.size().x).max(rect.left()),
+        Align::Center => rect.center().x - galley.size().x * 0.5,
         Align::Min => rect.left(),
     };
     p.with_clip_rect(rect).galley(
-        Pos2::new(x, rect.center().y - g.size().y * 0.5),
-        g,
+        Pos2::new(x, rect.center().y - galley.size().y * 0.5),
+        galley,
         Color32::TRANSPARENT,
     );
 }
@@ -7690,14 +7974,44 @@ fn format_system_time(st: SystemTime) -> String {
 }
 
 fn enumerate_drives() -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    for letter in b'A'..=b'Z' {
-        let p = PathBuf::from(format!("{}:\\", letter as char));
-        if p.exists() {
-            out.push(p);
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetLogicalDrives() -> u32;
         }
+        let mask = unsafe { GetLogicalDrives() };
+        let mut out = Vec::new();
+        for i in 0..26u32 {
+            if (mask & (1 << i)) != 0 {
+                let letter = (b'A' + i as u8) as char;
+                out.push(PathBuf::from(format!("{letter}:\\")));
+            }
+        }
+        out
     }
-    out
+    #[cfg(not(windows))]
+    {
+        let mut out = Vec::new();
+        for letter in b'A'..=b'Z' {
+            let p = PathBuf::from(format!("{}:\\", letter as char));
+            if p.exists() {
+                out.push(p);
+            }
+        }
+        out
+    }
+}
+
+fn compact_playbar_rect(pane: Rect) -> Rect {
+    let pad_x = 10.0;
+    let bar_h = 58.0;
+    let card_bottom = pane.bottom() - 8.0;
+    let card_top = (card_bottom - bar_h).max(pane.top() + 80.0);
+    Rect::from_min_max(
+        Pos2::new(pane.left() + pad_x, card_top),
+        Pos2::new((pane.right() - pad_x).max(pane.left() + 240.0), card_bottom),
+    )
 }
 
 #[cfg(test)]
@@ -7886,5 +8200,21 @@ mod tests {
             compute_effective_visualizer_position(VisualizerPosition::Showcase, 1, 900.0, 530.0, true),
             (VisualizerPosition::Showcase, false)
         );
+    }
+
+    #[test]
+    fn compact_playbar_rect_aligns_bottom_flush_with_sidebar() {
+        let pane = Rect::from_min_max(Pos2::new(220.0, 0.0), Pos2::new(1240.0, 780.0));
+        let card = compact_playbar_rect(pane);
+        assert!((card.bottom() - (pane.bottom() - 8.0)).abs() < 1e-4);
+        assert!((card.height() - 58.0).abs() < 1e-4);
+        assert!((card.left() - (pane.left() + 10.0)).abs() < 1e-4);
+        assert!((card.right() - (pane.right() - 10.0)).abs() < 1e-4);
+
+        // Short pane keeps bottom pinned without collapsing negative height
+        let short = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(400.0, 180.0));
+        let sc = compact_playbar_rect(short);
+        assert!((sc.bottom() - (short.bottom() - 8.0)).abs() < 1e-4);
+        assert!(sc.height() > 50.0);
     }
 }

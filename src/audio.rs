@@ -5,7 +5,6 @@
 //! and safe handle suspension for in-place tagging/renaming of the currently playing track.
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -114,44 +113,104 @@ pub fn spectrum_band_freq(band: usize, sample_rate: u32) -> f32 {
     f_min * (f_max / f_min).powf(t)
 }
 
+/// Precomputed Hann window and Goertzel coefficients for zero-alloc, zero-trig
+/// 48-band real-time spectrum analysis cached per `sample_rate`.
+pub struct SpectrumLut {
+    pub sample_rate: u32,
+    pub hann: [f32; LIVE_PCM_LEN],
+    pub coeffs: [f32; SPECTRUM_BANDS],
+}
+
+impl SpectrumLut {
+    pub fn new(sample_rate: u32) -> Self {
+        let sr_u32 = sample_rate.max(8_000);
+        let sr = sr_u32 as f32;
+        let inv_n_minus_1 = 1.0 / (LIVE_PCM_LEN - 1) as f32;
+        let mut hann = [0.0f32; LIVE_PCM_LEN];
+        for (i, w) in hann.iter_mut().enumerate() {
+            *w = 0.5 * (1.0 - (std::f32::consts::TAU * i as f32 * inv_n_minus_1).cos());
+        }
+        let mut coeffs = [0.0f32; SPECTRUM_BANDS];
+        for (b, c) in coeffs.iter_mut().enumerate() {
+            let freq = spectrum_band_freq(b, sr_u32);
+            let omega = std::f32::consts::TAU * freq / sr;
+            *c = 2.0 * omega.cos();
+        }
+        Self {
+            sample_rate: sr_u32,
+            hann,
+            coeffs,
+        }
+    }
+}
+
 /// Computes `SPECTRUM_BANDS` (48) log-spaced normalized magnitude bars in `[0.0, 1.0]`
-/// from a mono PCM slice using a Hann-windowed Goertzel bank. Intended to be called
-/// ONLY when `VisualizerPreset::LiveSpectrum` is active & playing (zero cost otherwise).
-pub fn compute_live_spectrum_bands(pcm: &[f32], sample_rate: u32) -> [f32; SPECTRUM_BANDS] {
+/// using precomputed `SpectrumLut` and an inverted 8-band chunked loop (SIMD-vectorizable,
+/// zero trig/pow calls, zero heap allocations).
+pub fn compute_live_spectrum_bands_with_lut(
+    pcm: &[f32],
+    lut: &SpectrumLut,
+) -> [f32; SPECTRUM_BANDS] {
     let mut bands = [0.0f32; SPECTRUM_BANDS];
     let n = pcm.len();
     if n < 8 {
         return bands;
     }
-    let sr = sample_rate.max(8_000) as f32;
-    let inv_n_minus_1 = 1.0 / (n - 1) as f32;
-    let mut windowed = Vec::with_capacity(n);
-    for (i, &s) in pcm.iter().enumerate() {
-        let w = 0.5 * (1.0 - (std::f32::consts::TAU * i as f32 * inv_n_minus_1).cos());
-        let val = if s.is_finite() { s } else { 0.0 };
-        windowed.push(val * w);
+
+    let mut s1 = [0.0f32; SPECTRUM_BANDS];
+    let mut s2 = [0.0f32; SPECTRUM_BANDS];
+    let coeffs = &lut.coeffs;
+
+    if n == LIVE_PCM_LEN {
+        for i in 0..LIVE_PCM_LEN {
+            let s = pcm[i];
+            let x = if s.is_finite() { s * lut.hann[i] } else { 0.0 };
+            for c_base in (0..SPECTRUM_BANDS).step_by(8) {
+                for k in 0..8 {
+                    let b = c_base + k;
+                    let s0 = x + coeffs[b] * s1[b] - s2[b];
+                    s2[b] = s1[b];
+                    s1[b] = s0;
+                }
+            }
+        }
+    } else {
+        let inv_n_minus_1 = 1.0 / (n - 1) as f32;
+        for (i, &s) in pcm.iter().enumerate() {
+            let w = 0.5 * (1.0 - (std::f32::consts::TAU * i as f32 * inv_n_minus_1).cos());
+            let x = if s.is_finite() { s * w } else { 0.0 };
+            for c_base in (0..SPECTRUM_BANDS).step_by(8) {
+                for k in 0..8 {
+                    let b = c_base + k;
+                    let s0 = x + coeffs[b] * s1[b] - s2[b];
+                    s2[b] = s1[b];
+                    s1[b] = s0;
+                }
+            }
+        }
     }
 
     let norm = 4.0 / n as f32;
-    for (b, slot) in bands.iter_mut().enumerate() {
-        let freq = spectrum_band_freq(b, sample_rate);
-        let omega = std::f32::consts::TAU * freq / sr;
-        let coeff = 2.0 * omega.cos();
-        let mut s1 = 0.0f32;
-        let mut s2 = 0.0f32;
-        for &x in &windowed {
-            let s0 = x + coeff * s1 - s2;
-            s2 = s1;
-            s1 = s0;
-        }
-        let power = (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0);
+    for b in 0..SPECTRUM_BANDS {
+        let power = (s1[b] * s1[b] + s2[b] * s2[b] - coeffs[b] * s1[b] * s2[b]).max(0.0);
         let mag = power.sqrt() * norm;
         if mag > 1e-6 {
             let db = 20.0 * mag.log10();
-            *slot = ((db + 54.0) / 54.0).clamp(0.0, 1.0);
+            bands[b] = ((db + 54.0) / 54.0).clamp(0.0, 1.0);
         }
     }
     bands
+}
+
+/// Computes `SPECTRUM_BANDS` (48) log-spaced normalized magnitude bars in `[0.0, 1.0]`
+/// from a mono PCM slice using a Hann-windowed Goertzel bank. Intended to be called
+/// ONLY when `VisualizerPreset::LiveSpectrum` is active & playing (zero cost otherwise).
+pub fn compute_live_spectrum_bands(pcm: &[f32], sample_rate: u32) -> [f32; SPECTRUM_BANDS] {
+    if pcm.len() < 8 {
+        return [0.0f32; SPECTRUM_BANDS];
+    }
+    let lut = SpectrumLut::new(sample_rate);
+    compute_live_spectrum_bands_with_lut(pcm, &lut)
 }
 
 /// Per-frequency-band stereo panning & stereo width metrics.
@@ -343,14 +402,95 @@ enum DecoderCmd {
     AdvanceNext,
     AdvancePrev,
     SuspendHandle(Arc<(Mutex<bool>, Condvar)>),
+    Wake,
 }
 
-struct RingQueue {
-    /// Interleaved stereo f32 frames (`[L, R, L, R, ...]`) at `src_rate`.
-    samples: VecDeque<f32>,
-    src_rate: u32,
-    eof: bool,
-    generation: u64,
+enum StreamCmd {
+    Play,
+    PauseAfterIdle,
+}
+
+pub const AUDIO_RING_CAP: usize = 262_144;
+const AUDIO_RING_MASK: usize = AUDIO_RING_CAP - 1;
+
+/// Lock-free power-of-2 SPSC ring buffer for interleaved stereo f32 PCM samples.
+/// Uses `AtomicU32` slots (plain `mov` on x86-64, zero `unsafe`) and an even/odd
+/// `generation` counter so Seek/Load/Stop clears never block the WASAPI callback.
+struct SpscRingBuffer {
+    samples: Box<[AtomicU32; AUDIO_RING_CAP]>,
+    read_idx: AtomicUsize,
+    write_idx: AtomicUsize,
+    src_rate: AtomicU32,
+    eof: AtomicBool,
+    generation: AtomicU64,
+}
+
+impl SpscRingBuffer {
+    fn new(src_rate: u32) -> Self {
+        let mut v = Vec::with_capacity(AUDIO_RING_CAP);
+        v.resize_with(AUDIO_RING_CAP, || AtomicU32::new(0));
+        let samples: Box<[AtomicU32; AUDIO_RING_CAP]> = v
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!());
+        Self {
+            samples,
+            read_idx: AtomicUsize::new(0),
+            write_idx: AtomicUsize::new(0),
+            src_rate: AtomicU32::new(src_rate.max(8_000)),
+            eof: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
+        }
+    }
+
+    fn clear_and_set(&self, src_rate: u32) {
+        let g = self.generation.load(Ordering::Relaxed);
+        self.generation.store(g.wrapping_add(1), Ordering::Release);
+        self.read_idx.store(0, Ordering::Relaxed);
+        self.write_idx.store(0, Ordering::Relaxed);
+        self.src_rate.store(src_rate.max(8_000), Ordering::Relaxed);
+        self.eof.store(false, Ordering::Relaxed);
+        self.generation.store(g.wrapping_add(2), Ordering::Release);
+    }
+
+    fn clear(&self) {
+        let g = self.generation.load(Ordering::Relaxed);
+        self.generation.store(g.wrapping_add(1), Ordering::Release);
+        self.read_idx.store(0, Ordering::Relaxed);
+        self.write_idx.store(0, Ordering::Relaxed);
+        self.eof.store(false, Ordering::Relaxed);
+        self.generation.store(g.wrapping_add(2), Ordering::Release);
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        let r = self.read_idx.load(Ordering::Acquire);
+        let w = self.write_idx.load(Ordering::Acquire);
+        w.wrapping_sub(r).min(AUDIO_RING_CAP)
+    }
+
+    #[inline]
+    fn free_space(&self) -> usize {
+        AUDIO_RING_CAP.saturating_sub(self.len()) & !1
+    }
+
+    fn push_slice(&self, data: &[f32]) -> usize {
+        let w = self.write_idx.load(Ordering::Relaxed);
+        let r = self.read_idx.load(Ordering::Acquire);
+        let used = w.wrapping_sub(r);
+        if used >= AUDIO_RING_CAP {
+            return 0;
+        }
+        let free = (AUDIO_RING_CAP - used) & !1;
+        let to_write = (data.len() & !1).min(free);
+        for (i, &val) in data[..to_write].iter().enumerate() {
+            self.samples[w.wrapping_add(i) & AUDIO_RING_MASK].store(val.to_bits(), Ordering::Relaxed);
+        }
+        if to_write > 0 {
+            self.write_idx.store(w.wrapping_add(to_write), Ordering::Release);
+        }
+        to_write
+    }
 }
 
 fn xorshift64(state: &mut u64) -> u64 {
@@ -502,7 +642,7 @@ impl ShuffleQueue {
 }
 
 struct SharedPlayback {
-    queue: Mutex<RingQueue>,
+    queue: SpscRingBuffer,
     playing: AtomicBool,
     muted: AtomicBool,
     mono: AtomicBool,
@@ -539,9 +679,49 @@ struct SharedPlayback {
     shuffle_cursor: AtomicUsize,
     /// Current track path & tech info.
     meta: Mutex<(Option<PathBuf>, AudioTechInfo, Option<String>)>,
+    /// Wake-on-drain flag so `decoder_thread` blocks on `cmd_rx.recv()` when idle/full.
+    decoder_wake_pending: AtomicBool,
+    stream_tx: Mutex<Option<std::sync::mpsc::Sender<StreamCmd>>>,
+    decoder_tx: Mutex<Option<std::sync::mpsc::Sender<DecoderCmd>>>,
 }
 
 impl SharedPlayback {
+    fn set_playing_state(&self, play: bool) {
+        self.playing.store(play, Ordering::Release);
+        if let Ok(g) = self.stream_tx.lock() {
+            if let Some(ref tx) = *g {
+                let _ = tx.send(if play {
+                    StreamCmd::Play
+                } else {
+                    StreamCmd::PauseAfterIdle
+                });
+            }
+        }
+        if play {
+            self.wake_decoder();
+        }
+    }
+
+    fn ensure_stream_playing_if_active(&self) {
+        if self.playing.load(Ordering::Acquire) {
+            if let Ok(g) = self.stream_tx.lock() {
+                if let Some(ref tx) = *g {
+                    let _ = tx.send(StreamCmd::Play);
+                }
+            }
+        }
+    }
+
+    fn wake_decoder(&self) {
+        if !self.decoder_wake_pending.swap(true, Ordering::AcqRel) {
+            if let Ok(g) = self.decoder_tx.lock() {
+                if let Some(ref tx) = *g {
+                    let _ = tx.send(DecoderCmd::Wake);
+                }
+            }
+        }
+    }
+
     fn current_playlist_index(&self, tracks: &[PathBuf]) -> Option<usize> {
         let stored = self.playlist_idx.load(Ordering::Acquire);
         if stored < tracks.len() {
@@ -583,22 +763,30 @@ pub struct AudioControlHandle {
 
 impl AudioControlHandle {
     pub fn play(&self) {
-        self.shared.playing.store(true, Ordering::Release);
+        self.shared.set_playing_state(true);
     }
 
     pub fn pause(&self) {
-        self.shared.playing.store(false, Ordering::Release);
+        self.shared.set_playing_state(false);
     }
 
     pub fn toggle_play_pause(&self) {
         let cur = self.shared.playing.load(Ordering::Acquire);
-        self.shared.playing.store(!cur, Ordering::Release);
+        self.shared.set_playing_state(!cur);
     }
 
     pub fn stop(&self) {
-        self.shared.playing.store(false, Ordering::Release);
+        self.shared.set_playing_state(false);
+        self.shared.pos_ms.store(0, Ordering::Relaxed);
+        self.shared.dur_ms.store(0, Ordering::Relaxed);
+        self.shared.playlist_idx.store(usize::MAX, Ordering::Release);
+        if let Ok(mut m) = self.shared.meta.lock() {
+            m.0 = None;
+            m.1 = AudioTechInfo::default();
+            m.2 = None;
+        }
         if let Ok(tx) = self.cmd_tx.lock() {
-            let _ = tx.send(DecoderCmd::Seek(0.0));
+            let _ = tx.send(DecoderCmd::Stop);
         }
     }
 
@@ -623,18 +811,15 @@ impl AudioControlHandle {
 pub struct AudioEngine {
     shared: Arc<SharedPlayback>,
     cmd_tx: std::sync::mpsc::Sender<DecoderCmd>,
-    _stream: Option<cpal::Stream>,
+    _stream_tx: std::sync::mpsc::Sender<StreamCmd>,
 }
 
 impl AudioEngine {
     pub fn new() -> Self {
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<DecoderCmd>();
+        let (stream_tx, stream_rx) = std::sync::mpsc::channel::<StreamCmd>();
         let shared = Arc::new(SharedPlayback {
-            queue: Mutex::new(RingQueue {
-                samples: VecDeque::with_capacity(48_000 * 4),
-                src_rate: 48_000,
-                eof: false,
-                generation: 0,
-            }),
+            queue: SpscRingBuffer::new(48_000),
             playing: AtomicBool::new(false),
             muted: AtomicBool::new(false),
             mono: AtomicBool::new(false),
@@ -662,9 +847,11 @@ impl AudioEngine {
             shuffle_queue: Mutex::new(ShuffleQueue::new()),
             shuffle_cursor: AtomicUsize::new(usize::MAX),
             meta: Mutex::new((None, AudioTechInfo::default(), None)),
+            decoder_wake_pending: AtomicBool::new(false),
+            stream_tx: Mutex::new(Some(stream_tx.clone())),
+            decoder_tx: Mutex::new(Some(cmd_tx.clone())),
         });
 
-        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<DecoderCmd>();
         let decoder_shared = Arc::clone(&shared);
         let loop_tx = cmd_tx.clone();
         thread::Builder::new()
@@ -672,11 +859,58 @@ impl AudioEngine {
             .spawn(move || decoder_thread(decoder_shared, cmd_rx))
             .ok();
 
-        let stream = build_output_stream(Arc::clone(&shared), loop_tx);
+        let stream_shared = Arc::clone(&shared);
+        thread::Builder::new()
+            .name("opensound-audio-stream".into())
+            .spawn(move || {
+                let Some(stream) = build_output_stream(Arc::clone(&stream_shared), loop_tx) else {
+                    return;
+                };
+                let mut is_paused = true;
+                loop {
+                    match stream_rx.recv() {
+                        Ok(StreamCmd::Play) => {
+                            if is_paused {
+                                let _ = stream.play();
+                                is_paused = false;
+                            }
+                        }
+                        Ok(StreamCmd::PauseAfterIdle) => {
+                            if is_paused {
+                                continue;
+                            }
+                            let mut keep_playing = false;
+                            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+                            loop {
+                                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                                if rem.is_zero() {
+                                    break;
+                                }
+                                match stream_rx.recv_timeout(rem) {
+                                    Ok(StreamCmd::Play) => {
+                                        keep_playing = true;
+                                        break;
+                                    }
+                                    Ok(StreamCmd::PauseAfterIdle) => continue,
+                                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                                }
+                            }
+                            if !keep_playing && !stream_shared.playing.load(Ordering::Acquire) {
+                                let _ = stream.pause();
+                                is_paused = true;
+                            }
+                        }
+                        Err(_) => return,
+                    }
+                }
+            })
+            .ok();
+
         Self {
             shared,
             cmd_tx,
-            _stream: stream,
+            _stream_tx: stream_tx,
         }
     }
 
@@ -762,12 +996,20 @@ impl AudioEngine {
 
     pub fn toggle_play_pause(&self) {
         let cur = self.shared.playing.load(Ordering::Acquire);
-        self.shared.playing.store(!cur, Ordering::Release);
+        self.shared.set_playing_state(!cur);
     }
 
     pub fn stop(&self) {
-        self.shared.playing.store(false, Ordering::Release);
-        let _ = self.cmd_tx.send(DecoderCmd::Seek(0.0));
+        self.shared.set_playing_state(false);
+        self.shared.pos_ms.store(0, Ordering::Relaxed);
+        self.shared.dur_ms.store(0, Ordering::Relaxed);
+        self.shared.playlist_idx.store(usize::MAX, Ordering::Release);
+        if let Ok(mut m) = self.shared.meta.lock() {
+            m.0 = None;
+            m.1 = AudioTechInfo::default();
+            m.2 = None;
+        }
+        let _ = self.cmd_tx.send(DecoderCmd::Stop);
     }
 
     pub fn seek(&self, secs: f64) {
@@ -780,6 +1022,7 @@ impl AudioEngine {
         self.shared
             .pos_ms
             .store((clamped * 1000.0) as u64, Ordering::Relaxed);
+        self.shared.ensure_stream_playing_if_active();
         let _ = self.cmd_tx.send(DecoderCmd::Seek(clamped));
     }
 
@@ -826,7 +1069,7 @@ impl AudioEngine {
         if !affected {
             return None;
         }
-        self.shared.playing.store(false, Ordering::Release);
+        self.shared.set_playing_state(false);
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let _ = self.cmd_tx.send(DecoderCmd::SuspendHandle(Arc::clone(&gate)));
         let (lock, cvar) = &*gate;
@@ -849,7 +1092,7 @@ impl AudioEngine {
     }
 
     pub fn unload(&self) {
-        self.shared.playing.store(false, Ordering::Release);
+        self.shared.set_playing_state(false);
         let _ = self.cmd_tx.send(DecoderCmd::Stop);
     }
 
@@ -986,36 +1229,104 @@ fn build_output_stream(
         let mut out_frames = 0usize;
         let mut trigger_loop_seek: Option<f64> = None;
         let mut trigger_eof = false;
+        let mut need_decoder_wake = false;
         let mut pcm_head = shared.live_pcm_head.load(Ordering::Relaxed);
 
-        if let Ok(mut q) = shared.queue.lock() {
-            if q.generation != last_gen {
-                last_gen = q.generation;
-                frac_pos = 0.0;
-                prev_l = 0.0;
-                prev_r = 0.0;
-                cur_l = 0.0;
-                cur_r = 0.0;
-                frames_consumed_since_ms = 0.0;
+        let q = &shared.queue;
+        let gen0 = q.generation.load(Ordering::Acquire);
+        if gen0 & 1 != 0 {
+            // Concurrent Seek/Load/Stop reset (~20 ns) — output silence without blocking.
+            out.fill(0.0);
+            return;
+        }
+        if gen0 != last_gen {
+            last_gen = gen0;
+            frac_pos = 0.0;
+            prev_l = 0.0;
+            prev_r = 0.0;
+            cur_l = 0.0;
+            cur_r = 0.0;
+            frames_consumed_since_ms = 0.0;
+        }
+
+        let mut r = q.read_idx.load(Ordering::Relaxed);
+        let w = q.write_idx.load(Ordering::Acquire);
+        let mut avail = w.wrapping_sub(r);
+        if avail > AUDIO_RING_CAP {
+            out.fill(0.0);
+            return;
+        }
+
+        let src_rate_u32 = q.src_rate.load(Ordering::Relaxed).max(8_000);
+        let eof_flag = q.eof.load(Ordering::Acquire);
+
+        if src_rate_u32 == out_rate.max(8_000) {
+            // Direct-copy fast path when source and output sample rates match!
+            for frame in out.chunks_mut(out_channels) {
+                if avail < 2 {
+                    if eof_flag {
+                        trigger_eof = true;
+                    }
+                    frame.fill(0.0);
+                    continue;
+                }
+                let mut l = f32::from_bits(q.samples[r & AUDIO_RING_MASK].load(Ordering::Relaxed));
+                let mut r_s = f32::from_bits(q.samples[r.wrapping_add(1) & AUDIO_RING_MASK].load(Ordering::Relaxed));
+                r = r.wrapping_add(2);
+                avail -= 2;
+                frames_consumed_since_ms += 1.0;
+
+                if mono {
+                    let m = (l + r_s) * 0.5;
+                    l = m;
+                    r_s = m;
+                }
+                let vis_l = if muted { 0.0 } else { l };
+                let vis_r = if muted { 0.0 } else { r_s };
+                let ring_idx = pcm_head & (LIVE_STEREO_LEN - 1);
+                shared.live_pcm_l[ring_idx].store(vis_l.to_bits(), Ordering::Relaxed);
+                shared.live_pcm_r[ring_idx].store(vis_r.to_bits(), Ordering::Relaxed);
+                pcm_head = pcm_head.wrapping_add(1);
+                l *= vol;
+                r_s *= vol;
+                pk_l = pk_l.max(l.abs());
+                pk_r = pk_r.max(r_s.abs());
+                sq_l += l * l;
+                sq_r += r_s * r_s;
+                sum_lr += l * r_s;
+                out_frames += 1;
+
+                if out_channels >= 2 {
+                    frame[0] = l;
+                    frame[1] = r_s;
+                    for extra in &mut frame[2..] {
+                        *extra = 0.0;
+                    }
+                } else if out_channels == 1 {
+                    frame[0] = (l + r_s) * 0.5;
+                }
             }
-            let src_rate = q.src_rate.max(8_000) as f64;
+        } else {
+            let src_rate = src_rate_u32 as f64;
             let step = src_rate / out_rate.max(8_000) as f64;
 
             for frame in out.chunks_mut(out_channels) {
                 while frac_pos >= 1.0 {
-                    if q.samples.len() >= 2 {
+                    if avail >= 2 {
                         prev_l = cur_l;
                         prev_r = cur_r;
-                        cur_l = q.samples.pop_front().unwrap_or(0.0);
-                        cur_r = q.samples.pop_front().unwrap_or(0.0);
+                        cur_l = f32::from_bits(q.samples[r & AUDIO_RING_MASK].load(Ordering::Relaxed));
+                        cur_r = f32::from_bits(q.samples[r.wrapping_add(1) & AUDIO_RING_MASK].load(Ordering::Relaxed));
+                        r = r.wrapping_add(2);
+                        avail -= 2;
                         frac_pos -= 1.0;
                         frames_consumed_since_ms += 1.0;
                     } else {
                         break;
                     }
                 }
-                if q.samples.len() < 2 && frac_pos >= 1.0 {
-                    if q.eof {
+                if avail < 2 && frac_pos >= 1.0 {
+                    if eof_flag {
                         trigger_eof = true;
                     }
                     frame.fill(0.0);
@@ -1023,39 +1334,44 @@ fn build_output_stream(
                 }
                 let t = frac_pos as f32;
                 let mut l = prev_l + (cur_l - prev_l) * t;
-                let mut r = prev_r + (cur_r - prev_r) * t;
+                let mut r_s = prev_r + (cur_r - prev_r) * t;
                 if mono {
-                    let m = (l + r) * 0.5;
+                    let m = (l + r_s) * 0.5;
                     l = m;
-                    r = m;
+                    r_s = m;
                 }
                 let vis_l = if muted { 0.0 } else { l };
-                let vis_r = if muted { 0.0 } else { r };
+                let vis_r = if muted { 0.0 } else { r_s };
                 let ring_idx = pcm_head & (LIVE_STEREO_LEN - 1);
                 shared.live_pcm_l[ring_idx].store(vis_l.to_bits(), Ordering::Relaxed);
                 shared.live_pcm_r[ring_idx].store(vis_r.to_bits(), Ordering::Relaxed);
                 pcm_head = pcm_head.wrapping_add(1);
                 l *= vol;
-                r *= vol;
+                r_s *= vol;
                 pk_l = pk_l.max(l.abs());
-                pk_r = pk_r.max(r.abs());
+                pk_r = pk_r.max(r_s.abs());
                 sq_l += l * l;
-                sq_r += r * r;
-                sum_lr += l * r;
+                sq_r += r_s * r_s;
+                sum_lr += l * r_s;
                 out_frames += 1;
 
                 if out_channels >= 2 {
                     frame[0] = l;
-                    frame[1] = r;
+                    frame[1] = r_s;
                     for extra in &mut frame[2..] {
                         *extra = 0.0;
                     }
                 } else if out_channels == 1 {
-                    frame[0] = (l + r) * 0.5;
+                    frame[0] = (l + r_s) * 0.5;
                 }
                 frac_pos += step;
             }
+        }
 
+        // Only commit read_idx / pos_ms / eof if no Seek/Load/Stop reset overlapped this callback.
+        if q.generation.load(Ordering::Acquire) == gen0 {
+            q.read_idx.store(r, Ordering::Release);
+            let src_rate = src_rate_u32 as f64;
             let advance_ms = (frames_consumed_since_ms / src_rate * 1000.0) as u64;
             if advance_ms > 0 {
                 frames_consumed_since_ms -= (advance_ms as f64 / 1000.0) * src_rate;
@@ -1066,8 +1382,16 @@ fn build_output_stream(
                     trigger_loop_seek = Some(la as f64 / 1000.0);
                 }
             }
+            if !eof_flag && avail < 48_000 * 2 {
+                need_decoder_wake = true;
+            }
         } else {
-            out.fill(0.0);
+            trigger_eof = false;
+            trigger_loop_seek = None;
+        }
+
+        if need_decoder_wake && !shared.decoder_wake_pending.swap(true, Ordering::AcqRel) {
+            let _ = loop_tx.send(DecoderCmd::Wake);
         }
 
         if let Some(target_s) = trigger_loop_seek {
@@ -1087,7 +1411,7 @@ fn build_output_stream(
                 shared.finished_gen.fetch_add(1, Ordering::Relaxed);
                 let _ = loop_tx.send(DecoderCmd::AdvanceNext);
             } else {
-                shared.playing.store(false, Ordering::Release);
+                shared.set_playing_state(false);
                 shared.finished_gen.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -1160,7 +1484,6 @@ fn build_output_stream(
         _ => return None,
     }
     .ok()?;
-    let _ = stream.play();
     Some(stream)
 }
 
@@ -1307,8 +1630,16 @@ fn open_ffmpeg(path: &Path, start_secs: f64) -> Result<(ActiveSource, AudioTechI
 }
 
 fn probe_duration_lofty(path: &Path) -> Option<f64> {
+    use lofty::config::ParseOptions;
     use lofty::file::AudioFile;
-    let tf = lofty::read_from_path(path).ok()?;
+    use lofty::probe::Probe;
+    let tf = Probe::open(path)
+        .ok()?
+        .options(ParseOptions::new().read_tags(false).read_cover_art(false))
+        .guess_file_type()
+        .ok()?
+        .read()
+        .ok()?;
     Some(tf.properties().duration().as_secs_f64())
 }
 
@@ -1437,12 +1768,7 @@ fn load_track_into_shared(
             shared
                 .pos_ms
                 .store((start_secs * 1000.0) as u64, Ordering::Relaxed);
-            if let Ok(mut q) = shared.queue.lock() {
-                q.samples.clear();
-                q.src_rate = sr;
-                q.eof = false;
-                q.generation += 1;
-            }
+            shared.queue.clear_and_set(sr);
             if let Ok(pl) = shared.playlist.lock() {
                 let len = pl.len();
                 let idx = pl
@@ -1461,11 +1787,11 @@ fn load_track_into_shared(
                 *m = (Some(path), tech, None);
             }
             *source = Some(src);
-            shared.playing.store(auto_play, Ordering::Release);
+            shared.set_playing_state(auto_play);
             true
         }
         Err(e) => {
-            shared.playing.store(false, Ordering::Release);
+            shared.set_playing_state(false);
             if let Ok(mut m) = shared.meta.lock() {
                 *m = (Some(path), AudioTechInfo::default(), Some(e));
             }
@@ -1482,11 +1808,7 @@ fn handle_decoder_cmd(
     match cmd {
         DecoderCmd::SuspendHandle(gate) => {
             *source = None;
-            if let Ok(mut q) = shared.queue.lock() {
-                q.samples.clear();
-                q.eof = false;
-                q.generation += 1;
-            }
+            shared.queue.clear();
             let (lock, cvar) = &*gate;
             if let Ok(mut d) = lock.lock() {
                 *d = true;
@@ -1512,7 +1834,7 @@ fn handle_decoder_cmd(
                 .map(|pl| pl.clone())
                 .unwrap_or_default();
             if tracks_snapshot.is_empty() {
-                shared.playing.store(false, Ordering::Release);
+                shared.set_playing_state(false);
                 return;
             }
 
@@ -1543,7 +1865,7 @@ fn handle_decoder_cmd(
                         return;
                     }
                 }
-                shared.playing.store(false, Ordering::Release);
+                shared.set_playing_state(false);
                 return;
             }
 
@@ -1568,7 +1890,7 @@ fn handle_decoder_cmd(
                     return;
                 }
             }
-            shared.playing.store(false, Ordering::Release);
+            shared.set_playing_state(false);
         }
         DecoderCmd::Seek(secs) => {
             let mut reopened = None;
@@ -1600,21 +1922,20 @@ fn handle_decoder_cmd(
                     *source = Some(s);
                 }
             }
-            if let Ok(mut q) = shared.queue.lock() {
-                q.samples.clear();
-                q.eof = false;
-                q.generation += 1;
-            }
+            shared.queue.clear();
         }
         DecoderCmd::Stop => {
             *source = None;
-            if let Ok(mut q) = shared.queue.lock() {
-                q.samples.clear();
-                q.eof = false;
-                q.generation += 1;
-            }
+            shared.queue.clear();
             shared.pos_ms.store(0, Ordering::Relaxed);
+            shared.dur_ms.store(0, Ordering::Relaxed);
+            if let Ok(mut m) = shared.meta.lock() {
+                m.0 = None;
+                m.1 = AudioTechInfo::default();
+                m.2 = None;
+            }
         }
+        DecoderCmd::Wake => {}
     }
 }
 
@@ -1622,6 +1943,7 @@ fn decoder_thread(shared: Arc<SharedPlayback>, cmd_rx: std::sync::mpsc::Receiver
     const TARGET_BUFFERED_SAMPLES: usize = 48_000 * 4; // ~2 seconds stereo (~768 KB)
     let mut source: Option<ActiveSource> = None;
     let mut scratch: Vec<f32> = Vec::with_capacity(16_384);
+    let mut pending_off: usize = 0;
 
     loop {
         // Drain pending commands (if multiple seeks arrive while scrubbing, keep the latest!)
@@ -1630,32 +1952,71 @@ fn decoder_thread(shared: Arc<SharedPlayback>, cmd_rx: std::sync::mpsc::Receiver
             match cmd {
                 DecoderCmd::SuspendHandle(gate) => {
                     handle_decoder_cmd(DecoderCmd::SuspendHandle(gate), &shared, &mut source);
+                    scratch.clear();
+                    pending_off = 0;
                     latest_cmd = None;
                 }
+                DecoderCmd::Wake => {}
                 other => latest_cmd = Some(other),
             }
         }
 
         if let Some(cmd) = latest_cmd {
             handle_decoder_cmd(cmd, &shared, &mut source);
+            scratch.clear();
+            pending_off = 0;
         }
 
-        let (need_more, is_eof) = shared
-            .queue
-            .lock()
-            .map(|q| (q.samples.len() < TARGET_BUFFERED_SAMPLES, q.eof))
-            .unwrap_or((false, true));
+        // Flush any leftover decoded samples if the ring buffer was temporarily full.
+        if pending_off < scratch.len() {
+            let pushed = shared.queue.push_slice(&scratch[pending_off..]);
+            pending_off += pushed;
+            if pending_off >= scratch.len() {
+                scratch.clear();
+                pending_off = 0;
+            } else {
+                shared.decoder_wake_pending.store(false, Ordering::Release);
+                if shared.queue.free_space() < 2 {
+                    match cmd_rx.recv() {
+                        Ok(cmd) => {
+                            let is_wake = matches!(cmd, DecoderCmd::Wake);
+                            handle_decoder_cmd(cmd, &shared, &mut source);
+                            if !is_wake {
+                                scratch.clear();
+                                pending_off = 0;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                continue;
+            }
+        }
 
-        if source.is_none() || !need_more || is_eof {
-            match cmd_rx.recv_timeout(Duration::from_millis(12)) {
-                Ok(cmd) => handle_decoder_cmd(cmd, &shared, &mut source),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        // Clear wake latch BEFORE checking queue length so any drain after this check
+        // will enqueue DecoderCmd::Wake and unblock cmd_rx.recv() immediately (0 idle wakeups!).
+        shared.decoder_wake_pending.store(false, Ordering::Release);
+
+        let need_more = shared.queue.len() < TARGET_BUFFERED_SAMPLES;
+        let is_eof = shared.queue.eof.load(Ordering::Acquire);
+        let playing = shared.playing.load(Ordering::Acquire);
+
+        if source.is_none() || is_eof || (!playing && !need_more) || !need_more {
+            match cmd_rx.recv() {
+                Ok(cmd) => {
+                    let is_wake = matches!(cmd, DecoderCmd::Wake);
+                    handle_decoder_cmd(cmd, &shared, &mut source);
+                    if !is_wake {
+                        scratch.clear();
+                        pending_off = 0;
+                    }
+                }
+                Err(_) => break,
             }
             continue;
         }
 
-        // Decode next packet/chunk into ring queue
+        // Decode next packet/chunk into lock-free SPSC ring buffer
         if let Some(ref mut src) = source {
             match src {
                 ActiveSource::Symphonia {
@@ -1671,29 +2032,27 @@ fn decoder_thread(shared: Arc<SharedPlayback>, cmd_rx: std::sync::mpsc::Receiver
                         match decoder.decode(&pkt) {
                             Ok(decoded) => {
                                 push_interleaved_stereo(&decoded, &mut scratch);
-                                if let Ok(mut q) = shared.queue.lock() {
-                                    q.samples.extend(scratch.iter().copied());
+                                let pushed = shared.queue.push_slice(&scratch);
+                                if pushed < scratch.len() {
+                                    pending_off = pushed;
+                                } else {
+                                    scratch.clear();
+                                    pending_off = 0;
                                 }
                             }
                             Err(symphonia::core::errors::Error::DecodeError(_)) => {}
                             Err(_) => {
-                                if let Ok(mut q) = shared.queue.lock() {
-                                    q.eof = true;
-                                }
+                                shared.queue.eof.store(true, Ordering::Release);
                             }
                         }
                     }
                     Err(_) => {
-                        if let Ok(mut q) = shared.queue.lock() {
-                            q.eof = true;
-                        }
+                        shared.queue.eof.store(true, Ordering::Release);
                     }
                 },
                 ActiveSource::Ffmpeg { stdout, buf, .. } => match stdout.read(buf) {
                     Ok(0) | Err(_) => {
-                        if let Ok(mut q) = shared.queue.lock() {
-                            q.eof = true;
-                        }
+                        shared.queue.eof.store(true, Ordering::Release);
                     }
                     Ok(n) => {
                         let aligned = n - (n % 8);
@@ -1703,8 +2062,12 @@ fn decoder_thread(shared: Arc<SharedPlayback>, cmd_rx: std::sync::mpsc::Receiver
                                 chunk[0], chunk[1], chunk[2], chunk[3],
                             ]));
                         }
-                        if let Ok(mut q) = shared.queue.lock() {
-                            q.samples.extend(scratch.iter().copied());
+                        let pushed = shared.queue.push_slice(&scratch);
+                        if pushed < scratch.len() {
+                            pending_off = pushed;
+                        } else {
+                            scratch.clear();
+                            pending_off = 0;
                         }
                     }
                 },
@@ -1912,5 +2275,31 @@ mod tests {
         assert_eq!(sq.step(0, None, false), None);
         assert_eq!(sq.step(1, Some(0), false), Some(0));
         assert_eq!(sq.step(1, Some(0), true), Some(0));
+    }
+
+    #[test]
+    fn spsc_ring_buffer_wraps_and_clears_cleanly() {
+        let rb = SpscRingBuffer::new(48_000);
+        assert_eq!(rb.len(), 0);
+        assert_eq!(rb.free_space(), AUDIO_RING_CAP);
+
+        let chunk: Vec<f32> = (0..1024).map(|i| i as f32).collect();
+        assert_eq!(rb.push_slice(&chunk), 1024);
+        assert_eq!(rb.len(), 1024);
+
+        rb.clear_and_set(44_100);
+        assert_eq!(rb.len(), 0);
+        assert_eq!(rb.src_rate.load(Ordering::Relaxed), 44_100);
+        assert_eq!(rb.generation.load(Ordering::Relaxed) & 1, 0);
+
+        // Push past wrap boundary
+        let big = vec![0.25f32; AUDIO_RING_CAP];
+        assert_eq!(rb.push_slice(&big), AUDIO_RING_CAP);
+        assert_eq!(rb.free_space(), 0);
+        assert_eq!(rb.push_slice(&[1.0, 2.0]), 0);
+        rb.read_idx.store(1000, Ordering::Release);
+        assert_eq!(rb.free_space(), 1000);
+        assert_eq!(rb.push_slice(&chunk), 1000);
+        assert_eq!(rb.len(), AUDIO_RING_CAP);
     }
 }

@@ -13,17 +13,18 @@
 //! Supports vertically stacking 1–4 visualizers alongside the full-height Loudness & Phase meter.
 
 use crate::audio::{
-    self, AudioEngine, PlaybackSnapshot, StereoBalanceBand, LIVE_STEREO_LEN, SPECTRUM_BANDS,
-    STEREO_BALANCE_BANDS,
+    self, AudioEngine, PlaybackSnapshot, SpectrumLut, StereoBalanceBand, LIVE_PCM_LEN,
+    LIVE_STEREO_LEN, SPECTRUM_BANDS, STEREO_BALANCE_BANDS,
 };
 use crate::config::{AppConfig, VisualizerColorPreset, VisualizerPosition, VisualizerPreset};
 use crate::theme::{self, TahoeTheme};
 use crate::waveform::{StereoPeak, WaveformData};
-use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Id, PointerButton, Pos2, Rect, RichText, Shape,
-    Stroke, StrokeKind, Ui, Vec2,
+use egui::{
+    self, Align2, Color32, ColorImage, CornerRadius, FontId, Id, Mesh, PointerButton, Pos2, Rect,
+    RichText, Shape, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
 };
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 
 pub const SPECTROGRAM_COLS: usize = 96;
 pub const DIGITAL_BARS_COUNT: usize = 32;
@@ -81,6 +82,40 @@ fn clamp_unit(v: f32) -> f32 {
     }
 }
 
+#[derive(Default)]
+struct CachedWaveformMesh {
+    key: Option<(PathBuf, usize, i32, i32, bool)>,
+    mesh: Mesh,
+}
+
+#[inline]
+fn push_mesh_rect(mesh: &mut Mesh, r: Rect, color: Color32) {
+    let base = mesh.vertices.len() as u32;
+    let uv = egui::epaint::WHITE_UV;
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: r.left_top(),
+        uv,
+        color,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: r.right_top(),
+        uv,
+        color,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: r.right_bottom(),
+        uv,
+        color,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: r.left_bottom(),
+        uv,
+        color,
+    });
+    mesh.indices
+        .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+}
+
 pub struct VisualizerState {
     // Smoothed live stereo VU peak-hold, RMS, correlation, LUFS-M
     pub meter_peak_hold_l: f32,
@@ -92,9 +127,10 @@ pub struct VisualizerState {
     pub corr_disp: f32,
     pub lufs_disp: f32,
 
-    // 48-band real-time spectrum
+    // 48-band real-time spectrum + cached Hann/Goertzel LUT
     pub spectrum_disp: [f32; SPECTRUM_BANDS],
     pub spectrum_peak: [f32; SPECTRUM_BANDS],
+    spectrum_lut: SpectrumLut,
 
     // 32-band live segmented LED digital equalizer + falling peak-hold caps
     pub digital_bars_disp: [f32; DIGITAL_BARS_COUNT],
@@ -105,12 +141,19 @@ pub struct VisualizerState {
     pub live_r: [f32; LIVE_STEREO_LEN],
     pub live_sr: u32,
 
-    // Fading multi-frame trail for Stereo Vectorscope (M/S normalized points)
+    // Fading multi-frame trail for Stereo Vectorscope (M/S normalized points, recycled Vecs)
     pub vector_trails: VecDeque<Vec<(f32, f32)>>,
 
-    // Scrolling waterfall history for Spectrogram (96 columns × 48 bands)
+    // Scrolling waterfall history for Spectrogram (96 columns × 48 bands) + cached GPU texture
     pub spectrogram_cols: VecDeque<[f32; SPECTRUM_BANDS]>,
     pub spectrogram_accum_dt: f64,
+    spectrogram_tex: Option<TextureHandle>,
+    spectrogram_tex_key: Option<(Color32, bool, bool)>,
+    spectrogram_dirty: bool,
+    spectrogram_img: ColorImage,
+
+    // Cached static white waveform meshes per stack slot (painted twice via 2 clip rects)
+    waveform_meshes: [CachedWaveformMesh; 4],
 
     // Live 60fps scrolling stereo L/R peak + RMS loudness history (160 columns)
     pub peak_history: VecDeque<PeakHistorySample>,
@@ -133,6 +176,7 @@ impl VisualizerState {
             lufs_disp: -60.0,
             spectrum_disp: [0.0; SPECTRUM_BANDS],
             spectrum_peak: [0.0; SPECTRUM_BANDS],
+            spectrum_lut: SpectrumLut::new(48_000),
             digital_bars_disp: [0.0; DIGITAL_BARS_COUNT],
             digital_bars_peak: [0.0; DIGITAL_BARS_COUNT],
             live_l: [0.0; LIVE_STEREO_LEN],
@@ -141,6 +185,14 @@ impl VisualizerState {
             vector_trails: VecDeque::with_capacity(VECTORSCOPE_TRAIL_FRAMES + 1),
             spectrogram_cols: VecDeque::with_capacity(SPECTROGRAM_COLS + 1),
             spectrogram_accum_dt: 0.0,
+            spectrogram_tex: None,
+            spectrogram_tex_key: None,
+            spectrogram_dirty: true,
+            spectrogram_img: ColorImage::new(
+                [SPECTROGRAM_COLS, SPECTRUM_BANDS],
+                Color32::TRANSPARENT,
+            ),
+            waveform_meshes: std::array::from_fn(|_| CachedWaveformMesh::default()),
             peak_history: VecDeque::with_capacity(PEAK_HISTORY_COLS + 1),
             peak_history_accum_dt: 0.0,
             stereo_balance: [StereoBalanceBand::default(); STEREO_BALANCE_BANDS],
@@ -209,7 +261,14 @@ impl VisualizerState {
             if has_vectorscope {
                 let step = (LIVE_STEREO_LEN / 160).max(1);
                 let inv_sq2 = std::f32::consts::FRAC_1_SQRT_2;
-                let mut pts = Vec::with_capacity(160);
+                let mut pts = if self.vector_trails.len() >= VECTORSCOPE_TRAIL_FRAMES {
+                    self.vector_trails
+                        .pop_front()
+                        .unwrap_or_else(|| Vec::with_capacity(160))
+                } else {
+                    Vec::with_capacity(160)
+                };
+                pts.clear();
                 for i in (0..LIVE_STEREO_LEN).step_by(step) {
                     let lv = l[i];
                     let rv = r[i];
@@ -304,8 +363,20 @@ impl VisualizerState {
             let dig_peak_decay = (-dt as f32 * 1.65).exp();
 
             if snap.playing {
-                let (pcm, sr) = audio.live_pcm_snapshot();
-                let live = audio::compute_live_spectrum_bands(&pcm, sr);
+                let (pcm, sr) = if need_stereo {
+                    let start = LIVE_STEREO_LEN - LIVE_PCM_LEN;
+                    let mut mono = [0.0f32; LIVE_PCM_LEN];
+                    for i in 0..LIVE_PCM_LEN {
+                        mono[i] = (self.live_l[start + i] + self.live_r[start + i]) * 0.5;
+                    }
+                    (mono, self.live_sr)
+                } else {
+                    audio.live_pcm_snapshot()
+                };
+                if self.spectrum_lut.sample_rate != sr.max(8_000) {
+                    self.spectrum_lut = SpectrumLut::new(sr);
+                }
+                let live = audio::compute_live_spectrum_bands_with_lut(&pcm, &self.spectrum_lut);
                 for i in 0..SPECTRUM_BANDS {
                     let target = live[i];
                     let prev = self.spectrum_disp[i];
@@ -340,6 +411,7 @@ impl VisualizerState {
                         while self.spectrogram_cols.len() > SPECTROGRAM_COLS {
                             self.spectrogram_cols.pop_front();
                         }
+                        self.spectrogram_dirty = true;
                     }
                 }
             } else {
@@ -480,7 +552,7 @@ fn is_live_only_preset(preset: VisualizerPreset) -> bool {
 pub fn render_visualizer_and_meter(
     ui: &mut Ui,
     cfg: &mut AppConfig,
-    vis: &VisualizerState,
+    vis: &mut VisualizerState,
     wf_opt: Option<&WaveformData>,
     snap: &PlaybackSnapshot,
     t: &TahoeTheme,
@@ -738,7 +810,7 @@ pub fn render_visualizer_and_meter(
                 paint_vis_spectrogram(
                     &wf_painter,
                     inner,
-                    &vis.spectrogram_cols,
+                    vis,
                     played_col,
                     t.dark,
                     cfg.visualizer_color == VisualizerColorPreset::Monochrome,
@@ -771,9 +843,11 @@ pub fn render_visualizer_and_meter(
                     } else {
                         wf.filled_buckets.min(wf.peaks.len())
                     };
-                    paint_vis_resonic_classic(
+                    paint_vis_resonic_classic_cached(
                         &wf_painter,
                         inner,
+                        &mut vis.waveform_meshes[slot_idx.min(3)],
+                        &wf.path,
                         &wf.peaks,
                         filled,
                         play_x,
@@ -809,9 +883,11 @@ pub fn render_visualizer_and_meter(
                     };
                     match preset {
                         VisualizerPreset::ResonicClassic => {
-                            paint_vis_resonic_classic(
+                            paint_vis_resonic_classic_cached(
                                 &wf_painter,
                                 inner,
+                                &mut vis.waveform_meshes[slot_idx.min(3)],
+                                &wf.path,
                                 &wf.peaks,
                                 filled,
                                 play_x,
@@ -1493,6 +1569,11 @@ fn paint_vis_live_digital_bars(
     let hi_col = blend_color(played_col, Color32::WHITE, if dark { 0.30 } else { 0.14 });
     let cap_col = blend_color(played_col, Color32::WHITE, if dark { 0.58 } else { 0.06 });
 
+    let mut mesh = Mesh::default();
+    let est_quads = DIGITAL_BARS_COUNT * max_segs;
+    mesh.vertices.reserve(est_quads * 4);
+    mesh.indices.reserve(est_quads * 6);
+
     for b in 0..DIGITAL_BARS_COUNT {
         let x = area.left() + b as f32 * pitch_x;
         let v = disp[b].clamp(0.0, 1.0);
@@ -1515,16 +1596,19 @@ fn paint_vis_live_digital_bars(
                 break;
             }
             let r = Rect::from_min_max(Pos2::new(x, y_top), Pos2::new(x + bar_w, y_bot));
-            if pk_seg == Some(s) {
-                p.rect_filled(r, CornerRadius::same(1), cap_col);
+            let col = if pk_seg == Some(s) {
+                cap_col
             } else if s < lit_segs {
                 let frac = s as f32 / max_segs.max(1) as f32;
-                let col = if frac > 0.72 { hi_col } else { mid_col };
-                p.rect_filled(r, CornerRadius::same(1), col);
+                if frac > 0.72 { hi_col } else { mid_col }
             } else {
-                p.rect_filled(r, CornerRadius::same(1), unlit_col);
-            }
+                unlit_col
+            };
+            push_mesh_rect(&mut mesh, r, col);
         }
+    }
+    if !mesh.indices.is_empty() {
+        p.add(Shape::mesh(mesh));
     }
 
     if area.height() >= 60.0 {
@@ -1594,6 +1678,9 @@ fn paint_vis_peak_history(
             Stroke::new(0.5, grid_col),
         );
 
+        let mut mesh = Mesh::default();
+        mesh.vertices.reserve(history.len() * 16);
+        mesh.indices.reserve(history.len() * 24);
         let mut l_crest = Vec::with_capacity(history.len());
         let mut r_crest = Vec::with_capacity(history.len());
         for (i, s) in history.iter().enumerate() {
@@ -1613,40 +1700,43 @@ fn paint_vis_peak_history(
 
             if pl > 0.01 {
                 let c = if pl > 0.94 { warn_col } else { played_col };
-                p.rect_filled(
+                push_mesh_rect(
+                    &mut mesh,
                     Rect::from_min_max(Pos2::new(x0, ly_pk), Pos2::new(x1, mid_y)),
-                    CornerRadius::ZERO,
                     c.gamma_multiply(0.32),
                 );
             }
             if rl > 0.01 {
-                p.rect_filled(
+                push_mesh_rect(
+                    &mut mesh,
                     Rect::from_min_max(
                         Pos2::new(x0, mid_y - rl * half_h),
                         Pos2::new(x1, mid_y),
                     ),
-                    CornerRadius::ZERO,
                     played_col.gamma_multiply(0.84),
                 );
             }
             if pr > 0.01 {
                 let c = if pr > 0.94 { warn_col } else { played_col };
-                p.rect_filled(
+                push_mesh_rect(
+                    &mut mesh,
                     Rect::from_min_max(Pos2::new(x0, mid_y), Pos2::new(x1, ry_pk)),
-                    CornerRadius::ZERO,
                     c.gamma_multiply(0.30),
                 );
             }
             if rr > 0.01 {
-                p.rect_filled(
+                push_mesh_rect(
+                    &mut mesh,
                     Rect::from_min_max(
                         Pos2::new(x0, mid_y),
                         Pos2::new(x1, mid_y + rr * half_h),
                     ),
-                    CornerRadius::ZERO,
                     played_col.gamma_multiply(0.76),
                 );
             }
+        }
+        if !mesh.indices.is_empty() {
+            p.add(Shape::mesh(mesh));
         }
         if l_crest.len() >= 2 {
             p.add(Shape::line(l_crest, Stroke::new(1.15, crest_col)));
@@ -1690,6 +1780,9 @@ fn paint_vis_peak_history(
             }
         }
 
+        let mut mesh = Mesh::default();
+        mesh.vertices.reserve(history.len() * 8);
+        mesh.indices.reserve(history.len() * 12);
         let mut crest = Vec::with_capacity(history.len());
         for (i, s) in history.iter().enumerate() {
             let x0 = area.left() + (offset + i) as f32 * col_w;
@@ -1701,22 +1794,25 @@ fn paint_vis_peak_history(
 
             if pk > 0.01 {
                 let c = if pk > 0.94 { warn_col } else { played_col };
-                p.rect_filled(
+                push_mesh_rect(
+                    &mut mesh,
                     Rect::from_min_max(Pos2::new(x0, y_pk), Pos2::new(x1, area.bottom())),
-                    CornerRadius::ZERO,
                     c.gamma_multiply(0.32),
                 );
             }
             if rms > 0.01 {
-                p.rect_filled(
+                push_mesh_rect(
+                    &mut mesh,
                     Rect::from_min_max(
                         Pos2::new(x0, area.bottom() - rms * area.height()),
                         Pos2::new(x1, area.bottom()),
                     ),
-                    CornerRadius::ZERO,
                     played_col.gamma_multiply(0.84),
                 );
             }
+        }
+        if !mesh.indices.is_empty() {
+            p.add(Shape::mesh(mesh));
         }
         if crest.len() >= 2 {
             p.add(Shape::line(crest, Stroke::new(1.2, crest_col)));
@@ -2007,46 +2103,68 @@ fn paint_vis_stereo_vectorscope(
 fn paint_vis_spectrogram(
     p: &egui::Painter,
     inner: Rect,
-    cols: &VecDeque<[f32; SPECTRUM_BANDS]>,
+    vis: &mut VisualizerState,
     played_col: Color32,
     dark: bool,
     monochrome: bool,
 ) {
     let area = inner;
-    let col_w = area.width() / SPECTROGRAM_COLS as f32;
-    let cell_h = area.height() / SPECTRUM_BANDS as f32;
-    let offset = SPECTROGRAM_COLS.saturating_sub(cols.len());
+    let tex_key = (played_col, dark, monochrome);
+    let needs_upload =
+        vis.spectrogram_tex.is_none() || vis.spectrogram_tex_key != Some(tex_key) || vis.spectrogram_dirty;
 
-    let hot_col = if monochrome {
-        if dark {
-            Color32::WHITE
-        } else {
-            Color32::from_rgb(0x14, 0x14, 0x18)
-        }
-    } else {
-        blend_color(played_col, Color32::WHITE, if dark { 0.52 } else { 0.12 })
-    };
-
-    for (ci, col_bands) in cols.iter().enumerate() {
-        let x0 = area.left() + (offset + ci) as f32 * col_w;
-        let x1 = (x0 + col_w + 0.4).min(area.right());
-        for (bi, &mag) in col_bands.iter().enumerate() {
-            if mag < 0.04 {
-                continue;
-            }
-            let y1 = area.bottom() - bi as f32 * cell_h;
-            let y0 = (y1 - cell_h - 0.3).max(area.top());
-            let c = if mag > 0.72 {
-                blend_color(played_col, hot_col, (mag - 0.72) / 0.28)
+    if needs_upload {
+        let offset = SPECTROGRAM_COLS.saturating_sub(vis.spectrogram_cols.len());
+        let hot_col = if monochrome {
+            if dark {
+                Color32::WHITE
             } else {
-                played_col.gamma_multiply((mag * 1.15).clamp(0.08, 0.95))
-            };
-            p.rect_filled(
-                Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1)),
-                CornerRadius::ZERO,
-                c,
-            );
+                Color32::from_rgb(0x14, 0x14, 0x18)
+            }
+        } else {
+            blend_color(played_col, Color32::WHITE, if dark { 0.52 } else { 0.12 })
+        };
+
+        vis.spectrogram_img.pixels.fill(Color32::TRANSPARENT);
+        for (ci, col_bands) in vis.spectrogram_cols.iter().enumerate() {
+            let col_x = offset + ci;
+            if col_x >= SPECTROGRAM_COLS {
+                break;
+            }
+            for (bi, &mag) in col_bands.iter().enumerate() {
+                if mag < 0.04 {
+                    continue;
+                }
+                let row_y = SPECTRUM_BANDS - 1 - bi;
+                let c = if mag > 0.72 {
+                    blend_color(played_col, hot_col, (mag - 0.72) / 0.28)
+                } else {
+                    played_col.gamma_multiply((mag * 1.15).clamp(0.08, 0.95))
+                };
+                vis.spectrogram_img.pixels[row_y * SPECTROGRAM_COLS + col_x] = c;
+            }
         }
+
+        if let Some(ref mut tex) = vis.spectrogram_tex {
+            tex.set(vis.spectrogram_img.clone(), TextureOptions::NEAREST);
+        } else {
+            vis.spectrogram_tex = Some(p.ctx().load_texture(
+                "os_spectrogram_96x48",
+                vis.spectrogram_img.clone(),
+                TextureOptions::NEAREST,
+            ));
+        }
+        vis.spectrogram_tex_key = Some(tex_key);
+        vis.spectrogram_dirty = false;
+    }
+
+    if let Some(ref tex) = vis.spectrogram_tex {
+        p.image(
+            tex.id(),
+            area,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
     }
 
     let lbl_col = played_col.gamma_multiply(0.55);
@@ -2067,9 +2185,11 @@ fn paint_vis_spectrogram(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_vis_resonic_classic(
+fn paint_vis_resonic_classic_cached(
     p: &egui::Painter,
     inner: Rect,
+    cache: &mut CachedWaveformMesh,
+    wf_path: &Path,
     peaks: &[StereoPeak],
     filled: usize,
     play_x: f32,
@@ -2077,56 +2197,106 @@ fn paint_vis_resonic_classic(
     unplayed_col: Color32,
     stereo_split: bool,
 ) {
-    let cols = (inner.width().round() as usize).clamp(48, 1800);
-    let n_peaks = peaks.len().max(1);
-    let step_x = inner.width() / cols as f32;
-    let mid_y = inner.center().y;
-    let ch_h = inner.height() * 0.5;
-    let l_center = inner.top() + ch_h * 0.5;
-    let r_center = mid_y + ch_h * 0.5;
-    let amp_split = (ch_h * 0.46).max(4.0);
-    let amp_mono = (inner.height() * 0.46).max(8.0);
-
-    for c in 0..cols {
-        let p_idx = (c * n_peaks) / cols;
-        if p_idx >= filled {
-            break;
+    let w_q = (inner.width() * 4.0).round() as i32;
+    let h_q = (inner.height() * 4.0).round() as i32;
+    let need_rebuild = match cache.key.as_ref() {
+        Some((cp, cf, cw, ch, cs)) => {
+            cp != wf_path || *cf != filled || *cw != w_q || *ch != h_q || *cs != stereo_split
         }
-        let pk = peaks[p_idx];
-        let x = inner.left() + c as f32 * step_x;
-        let col = if x <= play_x { played_col } else { unplayed_col };
+        None => true,
+    };
 
-        if stereo_split {
-            let ly0 = l_center - pk.l_max.abs().min(1.0) * amp_split;
-            let ly1 = l_center + pk.l_min.abs().min(1.0) * amp_split;
-            p.line_segment(
-                [
-                    Pos2::new(x, ly0.min(l_center - 0.5)),
-                    Pos2::new(x, ly1.max(l_center + 0.5)),
-                ],
-                Stroke::new(step_x.max(1.0), col),
-            );
-            let ry0 = r_center - pk.r_max.abs().min(1.0) * amp_split;
-            let ry1 = r_center + pk.r_min.abs().min(1.0) * amp_split;
-            p.line_segment(
-                [
-                    Pos2::new(x, ry0.min(r_center - 0.5)),
-                    Pos2::new(x, ry1.max(r_center + 0.5)),
-                ],
-                Stroke::new(step_x.max(1.0), col),
-            );
-        } else {
-            let up = pk.l_max.abs().max(pk.r_max.abs()).min(1.0);
-            let dn = pk.l_min.abs().max(pk.r_min.abs()).min(1.0);
-            let y0 = mid_y - up * amp_mono;
-            let y1 = mid_y + dn * amp_mono;
-            p.line_segment(
-                [
-                    Pos2::new(x, y0.min(mid_y - 0.6)),
-                    Pos2::new(x, y1.max(mid_y + 0.6)),
-                ],
-                Stroke::new(step_x.max(1.0), col),
-            );
+    if need_rebuild {
+        cache.mesh.vertices.clear();
+        cache.mesh.indices.clear();
+
+        let cols = (inner.width().round() as usize).clamp(48, 1800);
+        let n_peaks = peaks.len().max(1);
+        let step_x = inner.width() / cols as f32;
+        let half_w = step_x.max(1.0) * 0.5;
+        let h = inner.height();
+        let mid_y = h * 0.5;
+        let ch_h = h * 0.5;
+        let l_center = ch_h * 0.5;
+        let r_center = mid_y + ch_h * 0.5;
+        let amp_split = (ch_h * 0.46).max(4.0);
+        let amp_mono = (h * 0.46).max(8.0);
+
+        let est_bars = cols * if stereo_split { 2 } else { 1 };
+        cache.mesh.vertices.reserve(est_bars * 4);
+        cache.mesh.indices.reserve(est_bars * 6);
+
+        for c in 0..cols {
+            let p_idx = (c * n_peaks) / cols;
+            if p_idx >= filled {
+                break;
+            }
+            let pk = peaks[p_idx];
+            let x = c as f32 * step_x;
+            let x0 = x - half_w;
+            let x1 = x + half_w;
+
+            if stereo_split {
+                let ly0 = (l_center - pk.l_max.abs().min(1.0) * amp_split).min(l_center - 0.5);
+                let ly1 = (l_center + pk.l_min.abs().min(1.0) * amp_split).max(l_center + 0.5);
+                push_mesh_rect(
+                    &mut cache.mesh,
+                    Rect::from_min_max(Pos2::new(x0, ly0), Pos2::new(x1, ly1)),
+                    Color32::WHITE,
+                );
+                let ry0 = (r_center - pk.r_max.abs().min(1.0) * amp_split).min(r_center - 0.5);
+                let ry1 = (r_center + pk.r_min.abs().min(1.0) * amp_split).max(r_center + 0.5);
+                push_mesh_rect(
+                    &mut cache.mesh,
+                    Rect::from_min_max(Pos2::new(x0, ry0), Pos2::new(x1, ry1)),
+                    Color32::WHITE,
+                );
+            } else {
+                let up = pk.l_max.abs().max(pk.r_max.abs()).min(1.0);
+                let dn = pk.l_min.abs().max(pk.r_min.abs()).min(1.0);
+                let y0 = (mid_y - up * amp_mono).min(mid_y - 0.6);
+                let y1 = (mid_y + dn * amp_mono).max(mid_y + 0.6);
+                push_mesh_rect(
+                    &mut cache.mesh,
+                    Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1)),
+                    Color32::WHITE,
+                );
+            }
+        }
+        cache.key = Some((wf_path.to_path_buf(), filled, w_q, h_q, stereo_split));
+    }
+
+    if cache.mesh.indices.is_empty() {
+        return;
+    }
+
+    let origin = inner.min.to_vec2();
+    let base_clip = p.clip_rect();
+    let split_x = play_x.clamp(inner.left(), inner.right());
+
+    // Paint cached white waveform mesh twice using 2 mutually exclusive clip rects
+    if split_x > inner.left() {
+        let clip_l = Rect::from_min_max(inner.min, Pos2::new(split_x, inner.bottom()))
+            .intersect(base_clip);
+        if clip_l.is_positive() {
+            let mut m = cache.mesh.clone();
+            for v in &mut m.vertices {
+                v.pos += origin;
+                v.color = played_col;
+            }
+            p.with_clip_rect(clip_l).add(Shape::mesh(m));
+        }
+    }
+    if split_x < inner.right() {
+        let clip_r = Rect::from_min_max(Pos2::new(split_x, inner.top()), inner.max)
+            .intersect(base_clip);
+        if clip_r.is_positive() {
+            let mut m = cache.mesh.clone();
+            for v in &mut m.vertices {
+                v.pos += origin;
+                v.color = unplayed_col;
+            }
+            p.with_clip_rect(clip_r).add(Shape::mesh(m));
         }
     }
 }

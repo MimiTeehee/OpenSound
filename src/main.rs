@@ -5,6 +5,7 @@ mod app;
 mod audio;
 mod config;
 mod converter;
+mod d3d11_backend;
 mod discord_rpc;
 mod dnd;
 mod downloader;
@@ -24,7 +25,6 @@ mod visualizers;
 mod waveform;
 
 use app::OpenSoundApp;
-use eframe::egui;
 use std::io::Write;
 
 fn install_crash_panic_hook() {
@@ -64,28 +64,22 @@ fn install_crash_panic_hook() {
     }));
 }
 
-fn main() -> eframe::Result<()> {
+fn main() {
     install_crash_panic_hook();
 
     let initial_path = std::env::args().nth(1).map(std::path::PathBuf::from);
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("OpenSound")
-            .with_decorations(false)
-            // Solid opaque swapchain per OpenExplorer STYLE.md (zero Wallpaper Engine flicker,
-            // crisp Win11 DWMWCP_ROUND corners, and single-pass GPU GLSL Liquid Glass).
-            .with_transparent(false)
-            .with_drag_and_drop(true)
-            .with_visible(false)
-            .with_inner_size([1240.0, 780.0])
-            .with_min_inner_size([420.0, 360.0]),
-        vsync: true,
-        ..Default::default()
-    };
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("OpenSound")
+        .with_decorations(false)
+        // Solid opaque swapchain per OpenExplorer STYLE.md (zero Wallpaper Engine flicker,
+        // crisp Win11 DWMWCP_ROUND corners, and single-pass native D3D11 HLSL Liquid Glass).
+        .with_transparent(false)
+        .with_drag_and_drop(true)
+        .with_visible(false)
+        .with_inner_size([1240.0, 780.0])
+        .with_min_inner_size([420.0, 360.0]);
 
-    eframe::run_native(
-        "OpenSound",
-        options,
-        Box::new(move |cc| Ok(Box::new(OpenSoundApp::new(cc, initial_path)))),
-    )
+    if let Err(err) = d3d11_backend::run(viewport, move |ctx| OpenSoundApp::new(ctx, initial_path)) {
+        eprintln!("[OpenSound] {err}");
+    }
 }
