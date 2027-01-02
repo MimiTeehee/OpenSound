@@ -514,6 +514,7 @@ pub enum ModalAction {
     CompleteOnboarding,
     OpenOnboarding,
     StartSfProDownload,
+    ReloadFonts,
     SaveTags {
         paths: Vec<PathBuf>,
         patch: TagPatch,
@@ -2835,6 +2836,51 @@ pub fn render_active_modal(
                                                 .color(if is_err { t.warning } else { t.success }),
                                         );
                                     }
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(26.0);
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        settings_label(ui, SETTINGS_LABEL_W, "UI Font", t);
+                                        let cur_label = if cfg.ui_font.trim().is_empty() {
+                                            "Auto (System)".to_string()
+                                        } else {
+                                            cfg.ui_font.clone()
+                                        };
+                                        egui::ComboBox::from_id_salt("set_ui_font_combo")
+                                            .width(210.0)
+                                            .selected_text(cur_label)
+                                            .show_ui(ui, |ui| {
+                                                let is_auto = cfg.ui_font.trim().is_empty();
+                                                if ui
+                                                    .selectable_label(is_auto, "Auto (System)")
+                                                    .clicked()
+                                                    && !is_auto
+                                                {
+                                                    cfg.ui_font.clear();
+                                                    cfg_dirty = true;
+                                                    action = ModalAction::ReloadFonts;
+                                                }
+                                                for fname in theme::list_installed_system_fonts() {
+                                                    let is_sel =
+                                                        cfg.ui_font.eq_ignore_ascii_case(fname);
+                                                    if ui.selectable_label(is_sel, fname).clicked()
+                                                        && !is_sel
+                                                    {
+                                                        cfg.ui_font = fname.clone();
+                                                        cfg_dirty = true;
+                                                        action = ModalAction::ReloadFonts;
+                                                    }
+                                                }
+                                            });
+                                        if !cfg.ui_font.trim().is_empty()
+                                            && secondary_button(ui, "Reset", t, glass_on, glass_op)
+                                                .clicked()
+                                        {
+                                            cfg.ui_font.clear();
+                                            cfg_dirty = true;
+                                            action = ModalAction::ReloadFonts;
+                                        }
+                                    });
                                     ui.add_space(8.0);
                                     ui.horizontal(|ui| {
                                         ui.set_height(26.0);

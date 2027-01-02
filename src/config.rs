@@ -347,6 +347,8 @@ pub struct AppConfig {
     pub liquid_glass: bool,
     pub glass_opacity: f32,
     pub ui_scale: f32,
+    #[serde(default)]
+    pub ui_font: String,
     pub content_zoom: f32,
     pub volume: f32,
     pub muted: bool,
@@ -412,6 +414,7 @@ impl Default for AppConfig {
             liquid_glass: true,
             glass_opacity: 0.62,
             ui_scale: 1.0,
+            ui_font: String::new(),
             content_zoom: 1.0,
             volume: 0.80,
             muted: false,

@@ -325,7 +325,7 @@ impl OpenSoundApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_arg: Option<PathBuf>) -> Self {
         let mut cfg = AppConfig::load();
         let theme = TahoeTheme::for_mode(cfg.theme_mode);
-        theme::install_tahoe_fonts(&cc.egui_ctx);
+        theme::install_tahoe_fonts(&cc.egui_ctx, &cfg.ui_font);
         theme.apply_to_egui(&cc.egui_ctx);
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         cc.egui_ctx.set_zoom_factor(cfg.ui_scale);
@@ -374,8 +374,7 @@ impl OpenSoundApp {
         });
 
         let initial_vis_pos = cfg.visualizer_position;
-        let show_onboarding =
-            !cfg.onboarding_completed && !crate::sf_fonts::is_sf_pro_installed();
+        let show_onboarding = false;
         let mut app = Self {
             cfg,
             cfg_dirty_at: None,
@@ -2744,7 +2743,7 @@ impl eframe::App for OpenSoundApp {
 
         // 9. Active Modal Overlay (Liquid Glass)
         if self.sf_fonts.take_needs_reload() {
-            theme::install_tahoe_fonts(ctx);
+            theme::install_tahoe_fonts(ctx, &self.cfg.ui_font);
             self.notify("Installed Apple SF Pro fonts.", false);
         }
         if modal_open {
@@ -2784,6 +2783,9 @@ impl eframe::App for OpenSoundApp {
                 }
                 ModalAction::StartSfProDownload => {
                     self.sf_fonts.start(ctx);
+                }
+                ModalAction::ReloadFonts => {
+                    theme::install_tahoe_fonts(ctx, &self.cfg.ui_font);
                 }
                 ModalAction::SaveTags {
                     paths,

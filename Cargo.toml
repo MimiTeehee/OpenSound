@@ -1,6 +1,6 @@
 [package]
 name = "opensound"
-version = "0.7.3"
+version = "0.7.4"
 edition = "2021"
 description = "A lightweight Windows audio player, tagger, and media converter inspired by Resonic, written in Rust."
 license = "GPL-3.0-or-later"
