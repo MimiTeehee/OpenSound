@@ -1612,11 +1612,10 @@ pub fn draw_segmented_glass_tabs(
         };
 
         let seg_p = ui.painter().with_clip_rect(seg_r.intersect(ui.painter().clip_rect()));
-        let has_dot = badge_dot_idx == Some(i);
+        let _ = badge_dot_idx;
         if show_label {
             let g = seg_p.layout_no_wrap(lbl.to_string(), font.clone(), col);
-            let dot_w = if has_dot { 8.0 } else { 0.0 };
-            let content_w = ic_sz + gap + g.size().x + dot_w;
+            let content_w = ic_sz + gap + g.size().x;
             let start_x = seg_r.center().x - content_w * 0.5;
             let ic_r = Rect::from_center_size(
                 Pos2::new(start_x + ic_sz * 0.5, seg_r.center().y),
@@ -1628,20 +1627,10 @@ pub fn draw_segmented_glass_tabs(
                 g,
                 col,
             );
-            if has_dot {
-                let dot_c = Pos2::new(start_x + content_w - 3.0, seg_r.center().y);
-                seg_p.circle_filled(dot_c, 4.5, t.success.gamma_multiply(0.28));
-                seg_p.circle_filled(dot_c, 2.7, t.success);
-            }
         } else {
             // Ultra-narrow sidebar: crisp centered SF symbol + hover tooltip
             let ic_r = Rect::from_center_size(seg_r.center(), Vec2::splat(ic_sz));
             draw_sf(&seg_p, sym, ic_r, ic_sz, col);
-            if has_dot {
-                let dot_c = Pos2::new(ic_r.right() + 2.0, ic_r.top() + 2.0);
-                seg_p.circle_filled(dot_c, 4.0, t.success.gamma_multiply(0.28));
-                seg_p.circle_filled(dot_c, 2.5, t.success);
-            }
         }
 
         let resp = if !show_label {

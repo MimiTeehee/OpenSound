@@ -1116,7 +1116,7 @@ fn render_saved_folder_chips(
                 glass_op,
             );
             let fg = if is_active {
-                t.accent
+                Color32::WHITE
             } else {
                 t.text.gamma_multiply(0.92)
             };
@@ -1133,7 +1133,13 @@ fn render_saved_folder_chips(
                 "×",
                 FontId::proportional(12.0),
                 if rm_resp.hovered() {
-                    t.warning
+                    if is_active {
+                        Color32::WHITE
+                    } else {
+                        t.warning
+                    }
+                } else if is_active {
+                    Color32::from_white_alpha(220)
                 } else {
                     t.secondary
                 },
@@ -1199,13 +1205,6 @@ pub fn render_media_studio_pane(
                     StudioTab::Download => 0,
                     StudioTab::Convert => 1,
                 };
-                let badge_sub = if dl_snap.active {
-                    Some(0)
-                } else if cv_snap.active {
-                    Some(1)
-                } else {
-                    None
-                };
                 let (_, clicked_sub) = theme::draw_segmented_glass_tabs(
                     ui,
                     Id::new("studio_subtabs"),
@@ -1214,7 +1213,7 @@ pub fn render_media_studio_pane(
                         (SfSymbol::ArrowTrianglehead2Clockwise, "Convert"),
                     ],
                     active_sub,
-                    badge_sub,
+                    None,
                     220.0,
                     28.0,
                     t,

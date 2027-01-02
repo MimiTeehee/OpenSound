@@ -3086,7 +3086,7 @@ impl OpenSoundApp {
                         (SfSymbol::ArrowDownCircle, "Convert"),
                     ],
                     active_tab_idx,
-                    if studio_busy { Some(1) } else { None },
+                    None,
                     seg_w,
                     30.0,
                     t,

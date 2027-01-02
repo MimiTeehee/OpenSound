@@ -243,6 +243,19 @@ mod win_glass {
             // Zero non-client area always -> eliminates 1-frame Windows titlebar flashes on focus/resize/DWM changes!
             WM_NCCALCSIZE if wparam.0 != 0 => return LRESULT(0),
             WM_NCPAINT => return LRESULT(0),
+            // Prevent winit or external tools from re-adding classic Vista/Basic titlebar style bits.
+            0x007C /* WM_STYLECHANGING */
+                if wparam.0 as i32 == GWL_STYLE.0 && lparam.0 != 0 =>
+            {
+                #[repr(C)]
+                struct StyleStruct {
+                    _style_old: u32,
+                    style_new: u32,
+                }
+                let ss = &mut *(lparam.0 as *mut StyleStruct);
+                ss.style_new &= !(WS_CAPTION.0 | WS_DLGFRAME.0 | WS_BORDER.0 | WS_THICKFRAME.0);
+                return LRESULT(0);
+            }
             // Swallow background erase so Windows/DWM never flashes over our OpenGL surface when
             // Wallpaper Engine invalidates or updates the desktop behind OpenExplorer.
             WM_ERASEBKGND => return LRESULT(1),
